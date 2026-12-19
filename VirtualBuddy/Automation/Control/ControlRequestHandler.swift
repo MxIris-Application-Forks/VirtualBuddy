@@ -11,16 +11,67 @@ import VirtualWormhole
 final class ControlRequestHandler {
     typealias Report = @MainActor (String) async -> Void
 
-    private let automation: VMAutomationService
+    private var automation: VMAutomationService { interaction.automation }
     private var library: VMLibraryController { automation.library }
+    private let interaction: VMInteractionService
 
-    init(automation: VMAutomationService) {
-        self.automation = automation
+    init(interaction: VMInteractionService) {
+        self.interaction = interaction
+    }
+
+    /// Recheck the original machine even if "booted" changes while a command is in flight.
+    func permissionCheck(for request: ControlRequest) -> ControlServer.PermissionCheck {
+        let target: String
+        let required: VMAccess
+        switch request.command {
+        case .input(let vm, _, _, _), .stop(let vm, _, _, true):
+            target = vm
+            required = .control
+        case .start(let vm, let options) where options.waitsForScreen:
+            target = vm
+            required = .view
+        case .screenshot(let vm, _), .waitForScreen(let vm, _, _), .capture(let vm, _):
+            target = vm
+            required = .view
+        default: return { true }
+        }
+        guard let vm = try? automation.virtualMachine(matching: target) else { return { false } }
+        return { [self] in
+            guard let current = currentMachine(matching: vm) else { return false }
+            return interaction.access(current).allows(required)
+        }
+    }
+
+    private func currentMachine(matching vm: VBVirtualMachine) -> VBVirtualMachine? {
+        library.virtualMachines.first { $0.id == vm.id && $0.uuid == vm.uuid }
+    }
+
+    private func context(for vm: VBVirtualMachine) -> VMOperationContext {
+        // ControlServer enforces the global switch and monitors any required VM grant.
+        // A wait must stay bound to its original target even if "booted" changes.
+        VMOperationContext(vm: vm, source: .commandLine) { self.currentMachine(matching: vm) != nil }
+    }
+
+    private func screenPayload(_ result: VMInteractionService.ScreenResult, for vm: VBVirtualMachine) throws -> ControlPayload {
+        guard automation.sessionManager.session(for: vm) != nil else {
+            throw ControlError(.invalidState, "The virtual machine stopped during capture.")
+        }
+        let display = interaction.displayStatus(of: vm, interface: .commandLine, capture: result)
+        return .screen(ControlScreen(width: result.image?.width, height: result.image?.height, fingerprint: result.image?.fingerprint,
+                                     timedOut: result.timedOut, guestAppConnected: display.guestAppConnected,
+                                     readiness: display.readiness, readinessSource: display.source, png: result.data, media: result.media))
     }
 
     func handle(_ request: ControlRequest, report: @escaping Report) async throws -> ControlPayload {
-        let timeout = request.timeout
+        do {
+            return try await perform(request, report: report)
+        } catch let failure as VMLifecycleFailure {
+            throw failure.underlying
+        }
+    }
 
+    private func perform(_ request: ControlRequest, report: @escaping Report) async throws -> ControlPayload {
+        let timeout = request.timeout
         switch request.command {
         case .list(let runningOnly):
             let machines = library.virtualMachines
@@ -36,30 +87,28 @@ final class ControlRequestHandler {
             return .message("Opened the library.")
 
         case .open(let vm):
-            let vm = try installedMachine(vm)
+            let vm = try machine(vm)
+            try automation.requireInstalled(vm)
             automation.open(vm, options: nil)
             NSApp.activate()
             return .message("Opened \(vm.name.wrappedInSmartQuotes).")
         case .start(let vm, let options):
-            return try await start(try installedMachine(vm), options: options, timeout: timeout, report: report)
-        case .stop(let vm, let force, let wait):
-            return try await stop(try machine(vm), force: force, wait: wait, timeout: timeout)
+            return try await start(try machine(vm), options: options, timeout: timeout, report: report)
+        case .stop(let vm, let force, let wait, let confirm):
+            guard !force || !confirm else { throw ControlError(.failure, "Choose either --yes or --force.") }
+            return try await stop(try machine(vm), force: force, wait: wait, confirm: confirm, timeout: timeout)
         case .pause(let vm):
             let vm = try machine(vm)
-            let controller = try sessionController(for: vm)
-            guard controller.canPause else { throw invalidState(vm, controller, "so it can't be paused") }
-            try await controller.pause()
+            try await interaction.pause(context(for: vm))
             return .message("Paused \(vm.name.wrappedInSmartQuotes).")
         case .resume(let vm):
             let vm = try machine(vm)
-            let controller = try sessionController(for: vm)
-            guard controller.canResume else { throw invalidState(vm, controller, "so there's nothing to resume. Use `vbctl start` to start it") }
-            try await controller.resume()
+            try await interaction.resume(context(for: vm))
             return .message("Resumed \(vm.name.wrappedInSmartQuotes).")
         case .save(let vm):
             let vm = try machine(vm)
-            let controller = try sessionController(for: vm)
-            guard controller.state.canSaveAndClose else { throw invalidState(vm, controller, "so its state can't be saved") }
+            let controller = try automation.sessionController(for: vm)
+            guard controller.state.canSaveAndClose else { throw automation.invalidState(vm, controller, "so its state can't be saved") }
             try await controller.saveAndStop()
             return .message("Saved the state of \(vm.name.wrappedInSmartQuotes) and stopped it.")
 
@@ -69,7 +118,7 @@ final class ControlRequestHandler {
             return .guest(guestStatus(for: vm))
         case .guestInfo(let vm):
             let vm = try machine(vm)
-            guard let info = guestInfo(for: vm) else {
+            guard let info = guestInfo(from: automation.status(of: vm, interface: .commandLine)) else {
                 throw ControlError(.guestUnavailable, "\(vm.name.wrappedInSmartQuotes) hasn't reported anything about its system. That takes the VirtualBuddyGuest app running in the virtual machine.")
             }
             return .guestInfo(info)
@@ -89,6 +138,25 @@ final class ControlRequestHandler {
 
         case .display(let vm, let change):
             return .display(try display(of: try machine(vm), change: change))
+        case .capture(let reference, let request):
+            let target = try machine(reference)
+            let result = try await interaction.capture(request, in: context(for: target))
+            return try screenPayload(result, for: target)
+        case .input(let reference, let action, let observe, let screenshot):
+            let target = try machine(reference)
+            if let result = try await interaction.input(action, in: context(for: target), timeout: timeout, observe: observe, includePNG: screenshot) {
+                return try screenPayload(result, for: target)
+            }
+            return .message("Sent input to \(target.name.wrappedInSmartQuotes).")
+        case .screenshot(let reference, let fingerprintOnly):
+            let target = try machine(reference)
+            let result = try await interaction.screen(context(for: target), condition: nil, timeout: 0, includePNG: !fingerprintOnly)
+            return try screenPayload(result, for: target)
+        case .waitForScreen(let reference, let condition, let screenshot):
+            let target = try machine(reference)
+            let result = try await interaction.screen(context(for: target), condition: condition,
+                                                      timeout: ScreenWaitTimeout.validate(timeout), includePNG: screenshot)
+            return try screenPayload(result, for: target)
 
         case .shareList(let vm):
             return .shares(shares(of: try machine(vm)))
@@ -99,6 +167,8 @@ final class ControlRequestHandler {
 
         case .networkStatus(let vm):
             return .network(network(of: try machine(vm)))
+        case .networkSnapshot(let vm, let mac):
+            return .networkSnapshot(try networkSnapshot(of: machine(vm), mac: mac))
         case .networkReconnect(let vm):
             let vm = try machine(vm)
             let controller = try liveController(for: vm)
@@ -129,33 +199,13 @@ final class ControlRequestHandler {
         try automation.virtualMachine(matching: reference)
     }
 
-    private func installedMachine(_ reference: String) throws -> VBVirtualMachine {
-        let vm = try machine(reference)
-        guard !vm.needsInstall else {
-            throw ControlError(.invalidState, "\(vm.name.wrappedInSmartQuotes) hasn't finished installing. Open it in VirtualBuddy to continue the installation.")
-        }
-        return vm
-    }
-
-    /// The controller of a virtual machine whose window is open, whatever state it's in.
-    private func sessionController(for vm: VBVirtualMachine) throws -> VMController {
-        guard let controller = automation.controller(for: vm) else {
-            throw ControlError(.invalidState, "\(vm.name.wrappedInSmartQuotes) isn't running.")
-        }
-        return controller
-    }
-
     /// The controller of a virtual machine that's running or paused, which is when its live settings can be changed.
     private func liveController(for vm: VBVirtualMachine) throws -> VMController {
-        let controller = try sessionController(for: vm)
+        let controller = try automation.sessionController(for: vm)
         guard controller.state.isRunning || controller.state.isPaused else {
-            throw invalidState(vm, controller, "and this needs it to be running")
+            throw automation.invalidState(vm, controller, "and this needs it to be running")
         }
         return controller
-    }
-
-    private func invalidState(_ vm: VBVirtualMachine, _ controller: VMController, _ consequence: String) -> ControlError {
-        ControlError(.invalidState, "\(vm.name.wrappedInSmartQuotes) is \(controller.state.controlDescription), \(consequence).")
     }
 
     /// The saved model of a virtual machine, as its session has it when there is one.
@@ -178,42 +228,31 @@ final class ControlRequestHandler {
     // MARK: - Status
 
     private func summary(for vm: VBVirtualMachine) -> ControlMachine {
-        let controller = automation.controller(for: vm)
-        let model = controller?.virtualMachineModel ?? vm
+        summary(for: vm, status: automation.status(of: vm, interface: .commandLine))
+    }
 
-        let state: String
-        if let controller {
-            state = controller.state.controlName
-        } else if vm.needsInstall {
-            state = "not-installed"
-        } else {
-            state = vm.savedSession == nil ? "stopped" : "saved"
-        }
-
-        var guest: String?
-        if let controller, controller.state.isRunning || controller.state.isPaused {
-            guest = controller.guestAppConnectionStatus?.controlName
-        }
-
-        return ControlMachine(
+    private func summary(for vm: VBVirtualMachine, status: VMAutomationService.Status) -> ControlMachine {
+        ControlMachine(
             name: vm.name,
             uuid: vm.uuid,
             path: vm.bundleURL.path,
             system: vm.configuration.systemType.rawValue,
-            state: state,
-            detail: controller?.state.controlDetail,
-            guest: guest,
-            osVersion: model.guestSystemInformation?.information.osVersion,
-            baseImage: baseImageName(of: vm)
+            state: status.state,
+            detail: status.detail,
+            guest: status.guest?.controlName,
+            osVersion: status.cachedSystem?.osVersion,
+            baseImage: baseImageName(of: vm),
+            clipboardSharingEnabled: status.clipboardSharingEnabled
         )
     }
 
     private func detail(for vm: VBVirtualMachine) -> ControlMachineDetail {
+        let status = automation.status(of: vm, interface: .commandLine)
         let controller = automation.controller(for: vm)
         let tunnels = tunnels(of: vm)
         return ControlMachineDetail(
-            machine: summary(for: vm),
-            guestInfo: guestInfo(for: vm),
+            machine: summary(for: vm, status: status),
+            guestInfo: guestInfo(from: status),
             appearance: controller.flatMap { $0.guestAppearance == nil ? nil : appearance(of: $0) },
             display: currentDisplay(of: vm),
             tunnelCount: tunnels.tunnels.count,
@@ -236,70 +275,48 @@ final class ControlRequestHandler {
     // MARK: - Lifecycle
 
     private func start(_ vm: VBVirtualMachine, options: ControlStartOptions, timeout: Double?, report: Report) async throws -> ControlPayload {
-        let sessionOptions = VMSessionOptions(
-            bootInRecoveryMode: options.recovery,
-            bootInDFUMode: options.dfu,
-            bootOnInstallDevice: options.installDevice
-        )
-
-        let controller = try automation.session(for: vm).controller
-
-        if controller.state.isRunning || controller.state.isPaused {
-            guard !sessionOptions.requestsSpecialBoot else {
-                throw invalidState(vm, controller, "and it has to be stopped before it can start with different boot options")
-            }
-            if controller.canResume { try await controller.resume() }
-        } else {
-            guard controller.canStart else { throw invalidState(vm, controller, "so it can't be started right now") }
-
-            controller.reloadSavedSession()
-            controller.options = sessionOptions
-
-            do {
-                try await controller.start(discardingSavedSession: options.discardSavedState && controller.savedSession != nil, unattended: true)
-            } catch SavedSessionError.discardConfirmationRequired {
-                throw ControlError(.invalidState, "\(vm.name.wrappedInSmartQuotes) has a saved state, which these boot options can't continue from. Pass --discard-saved-state to delete the saved state and start anyway.")
-            } catch SavedSessionError.recoveryRequired(let issue) {
-                throw ControlError(.invalidState, "\(issue.explanation) Open \(vm.name.wrappedInSmartQuotes) in VirtualBuddy to decide what to do with its saved state.")
-            } catch SavedSessionError.restoreFailed(let error) {
-                throw ControlError(.failure, "The saved state of \(vm.name.wrappedInSmartQuotes) couldn't be restored. \(error.localizedDescription) Pass --discard-saved-state to delete the saved state and start anyway.")
-            }
-
-            guard controller.state.isRunning else {
-                throw ControlError(.failure, "\(vm.name.wrappedInSmartQuotes) didn't start. It's \(controller.state.controlDescription).")
-            }
+        if options.waitsForScreen && (options.dfu || options.waitForGuest) {
+            throw ControlError(.invalidState, "A screen wait can’t be combined with --dfu or --wait-for-guest.")
         }
-
-        if options.waitForGuest {
-            try await waitForGuest(in: controller, timeout: timeout, report: report)
+        let boot = VMSessionOptions(bootInRecoveryMode: options.recovery, bootInDFUMode: options.dfu,
+                                    bootOnInstallDevice: options.installDevice)
+        let result = try await interaction.start(context(for: vm), options: boot, discardSavedState: options.discardSavedState,
+                                                 isolateClipboard: options.noClipboard,
+                                                 waitFor: options.waitFor, timeout: timeout, includePNG: options.screenshot)
+        switch result {
+        case .screen(let screen):
+            return try screenPayload(screen, for: vm)
+        case .running(let controller):
+            if options.waitForGuest {
+                try await waitForGuest(in: controller, timeout: timeout, report: report)
+            }
+            return .machine(detail(for: vm))
         }
-
-        return .machine(detail(for: vm))
     }
 
-    private func stop(_ vm: VBVirtualMachine, force: Bool, wait: Bool, timeout: Double?) async throws -> ControlPayload {
-        let controller = try sessionController(for: vm)
-        guard controller.state.isActive else { throw invalidState(vm, controller, "so there's nothing to stop") }
-
+    private func stop(_ vm: VBVirtualMachine, force: Bool, wait: Bool, confirm: Bool, timeout: Double?) async throws -> ControlPayload {
         if force {
+            let controller = try automation.sessionController(for: vm)
+            guard controller.state.isActive else { throw automation.invalidState(vm, controller, "so there's nothing to stop") }
             try await controller.forceStop()
             return .message("Stopped \(vm.name.wrappedInSmartQuotes).")
         }
 
-        guard controller.state.isRunning || controller.state.isPaused else {
-            throw invalidState(vm, controller, "so it can't be asked to shut down. Pass --force to stop it regardless")
+        let context = context(for: vm)
+        if confirm {
+            let target = try automation.shutdownTarget(for: vm)
+            guard #available(macOS 14.4, *), vm.configuration.systemType == .mac else {
+                throw ControlError(.unsupported, "--yes requires a macOS guest and a Mac running macOS 14.4 or later.")
+            }
+            try await interaction.confirmShutdown(in: context, target: target, timeout: timeout ?? Double(ControlProtocol.shutdownTimeout))
+        } else {
+            let target = try await interaction.shutdown(context)
+            guard wait else { return .message("Asked \(vm.name.wrappedInSmartQuotes) to shut down.") }
+            try await self.wait(
+                timeout: timeout,
+                expiry: ControlError(.timedOut, "\(vm.name.wrappedInSmartQuotes) is still running. Check the guest for a shutdown dialog or unsaved documents.")
+            ) { try target.didShutDown() }
         }
-
-        // A paused guest can't act on the request.
-        if controller.state.isPaused { try await controller.resume() }
-        try await controller.stop()
-
-        guard wait else { return .message("Asked \(vm.name.wrappedInSmartQuotes) to shut down.") }
-
-        try await self.wait(
-            timeout: timeout,
-            expiry: ControlError(.timedOut, "\(vm.name.wrappedInSmartQuotes) is still shutting down. A guest can refuse to, for example because of unsaved documents. Pass --force to stop it regardless.")
-        ) { !controller.state.isActive }
 
         return .message("\(vm.name.wrappedInSmartQuotes) shut down.")
     }
@@ -334,14 +351,13 @@ final class ControlRequestHandler {
     }
 
     private func guestStatus(for vm: VBVirtualMachine) -> ControlGuestStatus {
-        let controller = automation.controller(for: vm)
-        let isLive = controller.map { $0.state.isRunning || $0.state.isPaused } ?? false
-        let status = isLive ? controller?.guestAppConnectionStatus?.controlName ?? "unsupported" : "not-running"
-        return ControlGuestStatus(status: status, appVersion: model(of: vm).guestSystemInformation?.information.guestAppVersion)
+        let status = automation.status(of: vm, interface: .commandLine)
+        let connection = status.isRunningOrPaused ? status.guest?.controlName ?? "unsupported" : "not-running"
+        return ControlGuestStatus(status: connection, appVersion: status.cachedSystem?.guestAppVersion)
     }
 
-    private func guestInfo(for vm: VBVirtualMachine) -> ControlGuestInfo? {
-        guard let record = model(of: vm).guestSystemInformation else { return nil }
+    private func guestInfo(from status: VMAutomationService.Status) -> ControlGuestInfo? {
+        guard let record = status.cachedReport else { return nil }
         let info = record.information
         return ControlGuestInfo(
             reportedAt: record.receivedAt,
@@ -637,6 +653,43 @@ final class ControlRequestHandler {
 
     // MARK: - Network
 
+    private func networkSnapshot(of vm: VBVirtualMachine, mac: String?) throws -> ControlNetworkSnapshot {
+        let controller = try automation.sessionController(for: vm)
+        guard case .running = controller.state, let network = controller.liveNetwork else {
+            throw ControlError(.invalidState, "Start or resume the virtual machine before looking up its address.")
+        }
+        let index = try Self.natDevice(in: network.devices, mac: mac)
+        let address = network.devices[index].macAddress
+        for other in library.activeVMControllers.compactMap(\.object) where other !== controller && other.state.isActive {
+            if other.liveNetwork?.devices.contains(where: { $0.isAttached && $0.macAddress == address }) == true {
+                throw ControlError(.ambiguous, "Another virtual machine is using MAC address \(address).")
+            }
+        }
+        return ControlNetworkSnapshot(uuid: vm.uuid, instanceID: network.instanceID, index: index, macAddress: address)
+    }
+
+    static func natDevice(in devices: [VMLiveNetwork.Device], mac: String?) throws -> Int {
+        let matches = devices.indices.filter { mac == nil || devices[$0].macAddress == mac }
+        if mac != nil && matches.isEmpty {
+            throw ControlError(.notFound, "No network adapter matches --mac. Check 'vbctl network status'.")
+        }
+        let attached = matches.filter { devices[$0].isAttached }
+        if !matches.isEmpty && attached.isEmpty {
+            throw ControlError(.invalidState, "The network adapter is disconnected.")
+        }
+        let nat = attached.filter { devices[$0].isNAT }
+        guard let index = nat.first else {
+            throw ControlError(.unsupported, "Guest IP discovery requires a NAT adapter using DHCP.")
+        }
+        guard !attached.contains(where: { $0 != index && devices[$0].macAddress == devices[index].macAddress }) else {
+            throw ControlError(.ambiguous, "Multiple adapters use the same MAC address.")
+        }
+        guard nat.count == 1 else {
+            throw ControlError(.ambiguous, "Multiple NAT adapters are attached. Choose one with --mac.")
+        }
+        return index
+    }
+
     private func network(of vm: VBVirtualMachine) -> ControlNetwork {
         let controller = automation.controller(for: vm)
         let configuration = controller?.liveConfiguration ?? vm.configuration
@@ -742,7 +795,7 @@ final class ControlRequestHandler {
     /// Both of these change what's on the virtual machine's disk, or copy it, which can't happen while something is using it.
     private func requireStopped(_ vm: VBVirtualMachine, _ consequence: String) throws {
         guard let controller = automation.controller(for: vm), controller.state.isActive else { return }
-        throw invalidState(vm, controller, consequence)
+        throw automation.invalidState(vm, controller, consequence)
     }
 
     private func baseImageOperation<T>(_ work: () async throws -> T) async throws -> T {
@@ -820,46 +873,6 @@ private extension ControlMachine {
         switch state {
         case "starting", "running", "paused", "saving", "restoring": true
         default: false
-        }
-    }
-}
-
-extension VMState {
-    /// The state as scripts see it.
-    var controlName: String {
-        switch self {
-        case .idle, .stopped: "stopped"
-        case .starting, .resizingDisk: "starting"
-        case .running: "running"
-        case .paused: "paused"
-        case .saving: "saving"
-        case .restoring: "restoring"
-        case .saved: "saved"
-        case .recoveryRequired: "recovery-required"
-        }
-    }
-
-    var controlDetail: String? {
-        switch self {
-        case .starting(let message), .resizingDisk(let message): message
-        case .saving(_, let phase), .restoring(_, let phase): phase.title
-        case .stopped(let error): error?.localizedDescription
-        case .recoveryRequired(let issue): issue.explanation
-        case .idle, .running, .paused, .saved: nil
-        }
-    }
-
-    /// The state as it reads in a sentence: "… is stopped".
-    var controlDescription: String {
-        switch self {
-        case .idle, .stopped: "stopped"
-        case .starting, .resizingDisk: "starting up"
-        case .running: "running"
-        case .paused: "paused"
-        case .saving: "saving its state"
-        case .restoring: "restoring its saved state"
-        case .saved: "stopped with a saved state"
-        case .recoveryRequired: "stopped with a saved state that needs attention"
         }
     }
 }

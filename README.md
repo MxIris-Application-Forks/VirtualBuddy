@@ -44,10 +44,15 @@ If a macOS restore image requires newer device support on the host, the catalog 
 - [Run and debug Mac apps in a VM from Xcode](#run-a-macos-app-from-xcode).
 - [Create VMs from a shared base image](#create-vms-from-a-shared-base-image) and reset them between tests on a Mac running macOS 27 or later.
 - Forward loopback TCP ports and Unix sockets between your Mac and a macOS guest with [Service Tunnels](./Documentation/ServiceTunnels.md), even when the VM’s network adapter is off.
-- Control VMs from Terminal and scripts with [`vbctl`](./Documentation/CommandLine.md). Turn on command-line access in **VirtualBuddy → Settings → Security**.
-- While a VM is running, choose **Guest → Virtual Machine Settings…** to change shared folders or display resolution. For macOS guests, changing resolution this way requires macOS 14 or later.
-- Toggle Dark Mode or choose **Automatically Sync with Host** from the VirtualBuddyGuest status button in the VM toolbar.
-- Right-click a VM in the library and choose **Get Info…** to see the macOS version and build that VirtualBuddyGuest last reported.
+- Control virtual machines from Terminal and scripts with [`vbctl`](./Documentation/CommandLine.md). When exactly one VM is booted, use [`booted`](./Documentation/CommandLine.md#use-it) in place of its name, as in `vbctl status booted`. [Wait for the screen](./Documentation/VMInput.md#wait-for-the-screen-in-scripts) to become interactive, change, or settle. Set [automation permissions](./Documentation/VMInput.md#choose-who-can-do-what) in **Configure… → Automation**.
+- [Find a NAT guest’s IPv4 address or wait for SSH](./Documentation/CommandLine.md#guest-ip-and-ssh) with `vbctl`, even without VirtualBuddyGuest.
+- [Confirm the macOS shutdown dialog](./Documentation/CommandLine.md#shut-down-a-macos-guest) on a trusted English-language VM with `vbctl stop <vm> --yes`. Requires Control permission.
+- Connect AI agents with the [built-in MCP server](./Documentation/VMInput.md#connect-an-mcp-client) on macOS 15 or later. In **Settings → Security**, turn on **Allow MCP access** and click **Manage Permissions…** to set access individually, change the whole library with **Set All to**, or choose a default for new virtual machines. [Approve each agent](./Documentation/VMInput.md#approve-an-agent) when it first requests access, or select **Allow any agent**. Use **Manage Agents…** to inspect or revoke approvals. MCP works with command-line access off.
+- [Debug a Mac app with a coding agent](./README-Developers.md#debug-with-a-coding-agent). In **Settings → Developer**, choose specific project folders or allow all folders. Agents can then prepare personal Xcode schemes, check guest readiness, and track launches through MCP. VirtualBuddy includes workflow guides for Xcode debugging, guest interaction, and compatibility testing.
+- The MCP server [waits for an interactive screen](./Documentation/VMInput.md#wait-for-the-screen) on startup and returns a screenshot. Agents and scripts can [check the result of an action or record a short video](./Documentation/VMInput.md#observe-and-record-the-screen). Recordings include timestamped images of key screen changes.
+- While a virtual machine is running, use the Automation button in the toolbar to [review requests and pause or resume automation](./Documentation/VMInput.md#review-and-pause-automation). Choose **Guest → Virtual Machine Settings…** to change permissions, shared folders, or display resolution. Changing resolution for macOS guests requires macOS 14 or later.
+- Toggle Dark Mode or choose **Automatically Sync with Host** from the VirtualBuddyGuest button in the toolbar.
+- Control-click a virtual machine in the library and choose **Get Info…** to see the macOS version and build last reported by VirtualBuddyGuest.
 - Open a `.vbvm` bundle from another folder or drive to add it to the library without moving it. **Remove from Library** leaves the files in place.
 
 ## Tips and Tricks
@@ -58,13 +63,15 @@ VirtualBuddy automatically mounts the **Guest** disk when you start a supported 
 
 On macOS 14 or later, the current guest app mounts shared folders automatically and supports clipboard sharing. Keep it running to use Service Tunnels, appearance controls, and Xcode debugging in the 2.3 beta.
 
+To keep a guest’s clipboard separate from your Mac and other VMs, shut down the VM and turn off **Sharing → Share Clipboard** in its settings. For a single run, use [`vbctl start Sequoia --no-clipboard`](Documentation/CommandLine.md#keep-the-clipboard-separate). Other guest features stay available.
+
 The [legacy guest app for macOS 13](./Documentation/GuestAppSupport.md) only mounts shared folders automatically. macOS 12 guests run without VirtualBuddyGuest.
 
 ![VirtualBuddyGuest on the Guest disk in Finder and its menu bar panel](./assets/GuestApp.webp)
 
 ### macOS beta updates in a VM
 
-Open **macOS Beta Updates…** from the VirtualBuddyGuest menu bar icon inside the VM. You can open Apple’s beta settings from there. If the program is missing, the experimental **Beta Profiles** section can offer Developer Beta updates for your current macOS version and an optional upgrade to the next major release. The [catalog](Documentation/BetaEnrollmentPlan.md) covers macOS 14, 15, 26, and 27. You need a recent host and guest app. The available choices depend on the published catalog, and Apple determines whether an update is available.
+Open **macOS Beta Updates…** from the VirtualBuddyGuest menu bar icon inside the VM. You can open Apple’s beta settings from there. If the program is missing, the experimental **Beta Profiles** section can offer Developer Beta updates for your current macOS version and an optional upgrade to the next major release. The [catalog](Documentation/Development/BetaEnrollmentPlan.md) covers macOS 14, 15, 26, and 27. You need a recent host and guest app. The available choices depend on the published catalog, and Apple determines whether an update is available.
 
 1. [Duplicate the VM](#duplicate-a-virtual-machine) before trying a beta. Choose **Review Profile…** for the desired version and confirm.
 2. In the guest’s **System Settings → General → Device Management**, double-click **VirtualBuddy — macOS Beta Updates**. Check that it’s signed by **Developer ID Application: Buddy Software LTDA (8C7439RJLG)** before installing.
@@ -110,5 +117,5 @@ For older guests, use macOS File Sharing over the VM’s network connection.
 
 1. Open `VirtualBuddy.xcodeproj` in Xcode 27 with the macOS 27 SDK.
 2. In [Signing.xcconfig](./VirtualBuddy/Config/Signing.xcconfig), set `VB_BUNDLE_ID_PREFIX` to a unique prefix such as `com.yourname.` (including the trailing period).
-3. In **Signing & Capabilities**, select your development team for the app and its embedded targets, including `VirtualBuddyGuest`, `VirtualBuddyGuestHelper`, and `VirtualInstallationService`. Set `VB_DEVELOPMENT_TEAM` in [Security.xcconfig](./VirtualBuddy/Config/Security.xcconfig) to the same team ID for the installation service’s signing checks.
+3. In **Signing & Capabilities**, select your development team for the app and its embedded targets, including `VirtualBuddyGuest`, `VirtualBuddyGuestHelper`, `VirtualBuddyMCP`, and `VirtualInstallationService`. Set `VB_DEVELOPMENT_TEAM` in [Security.xcconfig](./VirtualBuddy/Config/Security.xcconfig) to the same team ID for the installation service’s signing checks.
 4. Choose the **VirtualBuddy** scheme and build and run it on **My Mac**.

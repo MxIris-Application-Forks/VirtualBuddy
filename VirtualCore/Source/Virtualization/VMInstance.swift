@@ -15,10 +15,22 @@ import VMBridge
 import VMBridgeVirtualization
 import ManagedPreferencesKit
 
+/// A lightweight identity for one boot or restore. Waiting for this run never retains
+/// its VM, and a later boot of the same library entry cannot satisfy the wait.
+@MainActor
+public final class VMRun {
+    public enum Phase {
+        case active, cleaningUp, guestStopped, forced, saved, failed(Error)
+    }
+
+    public fileprivate(set) var phase: Phase = .active
+}
+
 @MainActor
 public final class VMInstance: NSObject, ObservableObject {
 
     private let library: VMLibraryController
+    private let isolateClipboard: Bool
 
     private let logger: Logger
 
@@ -26,6 +38,7 @@ public final class VMInstance: NSObject, ObservableObject {
 
     private var _virtualMachine: VZVirtualMachine?
     private var runtimeConfiguration: VZVirtualMachineConfiguration?
+    private let instanceID = UUID()
     /// Restore must reconstruct the original displays even when their runtime settings have changed.
     private var initialDisplayDevices: [VBDisplayDevice] = []
 
@@ -72,7 +85,7 @@ public final class VMInstance: NSObject, ObservableObject {
 
     func connectDebugger(to port: UInt32) async throws -> VZVirtioSocketConnection {
         guard let device = try virtualMachine.socketDevices.first as? VZVirtioSocketDevice else {
-            throw Failure("The VM has no guest communication socket.")
+            throw Failure("The guest communication socket is missing.")
         }
         return try await device.connect(toPort: port)
     }
@@ -104,10 +117,13 @@ public final class VMInstance: NSObject, ObservableObject {
         }
     }
     
-    var onVMStop: (Error?) -> Void = { _ in }
+    let run = VMRun()
+    private let onVMStop: (VMRun, Error?) -> Void
     
-    init(with vm: VBVirtualMachine, library: VMLibraryController, onVMStop: @escaping (Error?) -> Void) {
+    init(with vm: VBVirtualMachine, library: VMLibraryController, isolateClipboard: Bool = false,
+         onVMStop: @escaping (VMRun, Error?) -> Void) {
         self.virtualMachineModel = vm
+        self.isolateClipboard = isolateClipboard
         self.runtimeModel = vm
         self.library = library
         self.onVMStop = onVMStop
@@ -238,9 +254,8 @@ public final class VMInstance: NSObject, ObservableObject {
         /// A restored virtual machine is constructed from the configuration that was captured when the session was saved,
         /// so that later changes to the settings can't make it differ from the saved memory.
         var model = virtualMachineModel
-        if let restoration {
-            model.configuration = restoration.configuration
-        }
+        model.configuration = virtualMachineModel.configuration.forRun(restoring: restoration?.configuration,
+                                                                       isolateClipboard: isolateClipboard)
 
         let runtime = try await Self.makeRuntimeConfiguration(for: model, installImageURL: installImage, restoration: restoration)
         let config = runtime.configuration
@@ -284,7 +299,8 @@ public final class VMInstance: NSObject, ObservableObject {
         guard let device = vm.socketDevices.first as? VZVirtioSocketDevice else {
             throw Failure("The guest communication socket device is unavailable.")
         }
-        let session = HostGuestSession(connection: .host(socketDevice: device, port: GuestCommunication.port))
+        let session = HostGuestSession(connection: .host(socketDevice: device, port: GuestCommunication.port),
+                                       clipboardSharingEnabled: runtimeModel.configuration.clipboardSharingEnabled)
         if !isRecoveryBoot, runtimeModel.configuration.systemType == .mac {
             session.configureBetaProfiles { request in
                 try await BetaProfileStore.shared.handle(request)
@@ -397,7 +413,7 @@ public final class VMInstance: NSObject, ObservableObject {
 
             enforceSharedFoldersPolicy()
             networkAttachmentHelper?.enforcePolicy()
-            try runtimeConfiguration.require("The VM configuration is unavailable.")
+            try runtimeConfiguration.require("The virtual machine configuration is unavailable.")
                 .validateMicrophonePolicy(preferences: VirtualBuddyManagedPreferences.schema.reader())
             try await vm.start(options: startOptions)
             enforceSharedFoldersPolicy()
@@ -446,7 +462,7 @@ public final class VMInstance: NSObject, ObservableObject {
         enforceSharedFoldersPolicy()
         networkAttachmentHelper?.enforcePolicy()
         if #available(macOS 27.0, *) { await usbDeviceController?.enforcePolicy() }
-        try runtimeConfiguration.require("The VM configuration is unavailable.")
+        try runtimeConfiguration.require("The virtual machine configuration is unavailable.")
             .validateMicrophonePolicy(preferences: VirtualBuddyManagedPreferences.schema.reader())
         try await vm.resume()
         enforceSharedFoldersPolicy()
@@ -526,7 +542,7 @@ public final class VMInstance: NSObject, ObservableObject {
         }
     }
 
-    func stop() async throws {
+    func stop() throws {
         logger.debug(#function)
 
         let vm = try ensureVM()
@@ -539,10 +555,12 @@ public final class VMInstance: NSObject, ObservableObject {
 
         let vm = try ensureVM()
         
+        run.phase = .forced
         await stopGuestCommunication()
         do {
             try await vm.stop()
         } catch {
+            if !didHandleStop { run.phase = .active }
             try? startGuestCommunication()
             throw error
         }
@@ -552,6 +570,22 @@ public final class VMInstance: NSObject, ObservableObject {
         removeWorkingGuestAdditionsMedia()
 
         library.unregisterBootedVM(self)
+    }
+
+    /// The MAC belongs to the configuration used at boot, but the attachment can change at runtime.
+    var liveNetwork: VMLiveNetwork? {
+        guard let machine = _virtualMachine, let configuration = runtimeConfiguration else { return nil }
+        let devices = machine.networkDevices
+        guard devices.count == configuration.networkDevices.count else { return nil }
+        let adapters = zip(configuration.networkDevices, devices).map { config, device in
+            let attachment = device.attachment
+            return VMLiveNetwork.Device(
+                macAddress: config.macAddress.string.uppercased(),
+                isAttached: attachment != nil,
+                isNAT: attachment is VZNATNetworkDeviceAttachment
+            )
+        }
+        return VMLiveNetwork(instanceID: instanceID, devices: adapters)
     }
 
     /// Replaces every supported network attachment on the running VM.
@@ -618,7 +652,7 @@ public final class VMInstance: NSObject, ObservableObject {
         var model = runtimeModel
         // Live resolution and density are device state, not the configuration used to construct the VM.
         model.configuration.hardware.displayDevices = initialDisplayDevices
-        let runtimeConfiguration = try runtimeConfiguration.require("The VM configuration is unavailable.")
+        let runtimeConfiguration = try runtimeConfiguration.require("The virtual machine configuration is unavailable.")
 
         var resources = [SavedSessionCapturePlan.ResourceSource]()
 
@@ -670,7 +704,13 @@ public final class VMInstance: NSObject, ObservableObject {
     func tearDownAfterSave() async throws {
         let vm = try ensureVM()
 
-        try await vm.stop()
+        run.phase = .saved
+        do {
+            try await vm.stop()
+        } catch {
+            if !didHandleStop { run.phase = .active }
+            throw error
+        }
 
         await releaseStoppedVirtualMachine()
     }
@@ -707,7 +747,7 @@ public final class VMInstance: NSObject, ObservableObject {
 
         do {
             let vm = try ensureVM()
-            let configuration = try runtimeConfiguration.require("The VM configuration is unavailable.")
+            let configuration = try runtimeConfiguration.require("The virtual machine configuration is unavailable.")
 
             if let difference = SavedSessionRuntimeDescription(configuration: configuration).firstDifference(from: preparation.manifest.runtimeDescription) {
                 throw SavedSessionError.configurationChanged(difference)
@@ -786,7 +826,7 @@ public final class VMInstance: NSObject, ObservableObject {
             let e = Failure("The virtual machine instance is not available.")
 
             DispatchQueue.main.async {
-                self.onVMStop(e)
+                self.onVMStop(self.run, e)
             }
             
             throw e
@@ -852,6 +892,7 @@ extension VMInstance: VZVirtualMachineDelegate {
 
         guard !didHandleStop else { return }
         didHandleStop = true
+        if case .active = run.phase { run.phase = .cleaningUp }
 
         if let error {
             logger.error("Guest stopped with error: \(String(describing: error), privacy: .public)")
@@ -863,7 +904,10 @@ extension VMInstance: VZVirtualMachineDelegate {
             await stopGuestCommunication()
             removeWorkingGuestAdditionsMedia()
             library.unregisterBootedVM(self)
-            onVMStop(error)
+            if case .cleaningUp = run.phase {
+                run.phase = error.map(VMRun.Phase.failed) ?? .guestStopped
+            }
+            onVMStop(run, error)
         }
     }
     

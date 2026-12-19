@@ -24,6 +24,7 @@ public final class HostGuestSession {
         get { engine.onDesktopPicture }
         set { engine.onDesktopPicture = newValue }
     }
+    public var currentSystemInformation: GuestSystemInformation? { engine.currentSystemInformation }
     public var onSystemInformation: ((GuestSystemInformation) -> Void)? {
         get { engine.onSystemInformation }
         set { engine.onSystemInformation = newValue }
@@ -32,8 +33,10 @@ public final class HostGuestSession {
         get { engine.onNotification }
         set { engine.onNotification = newValue }
     }
-    public init(connection: VMConnection) {
-        engine = GuestSessionEngine(connection: LiveGuestConnection(connection: connection), endpoint: .host, hostClipboard: .shared, providers: .live)
+    public init(connection: VMConnection, clipboardSharingEnabled: Bool = true) {
+        // Even constructing the shared coordinator reads the host pasteboard.
+        engine = GuestSessionEngine(connection: LiveGuestConnection(connection: connection), endpoint: .host,
+                                    hostClipboard: clipboardSharingEnabled ? .shared : nil, providers: .live)
     }
     @discardableResult public func start() -> Task<Void, Never> {
         let task = engine.start()
@@ -97,6 +100,7 @@ final class GuestSessionEngine {
     private let notifications: NotificationsGuestService
     private let defaults: DefaultsGuestService
     private let systemInformation: SystemInformationGuestService
+    var currentSystemInformation: GuestSystemInformation? { systemInformation.currentInformation }
     let tunnels: TunnelGuestService
     let debugging: DebugGuestService
     let appearance: AppearanceGuestService
@@ -129,10 +133,14 @@ final class GuestSessionEngine {
         tunnels = TunnelGuestService(context: context)
         debugging = DebugGuestService(context: context)
         betaEnrollment = BetaEnrollmentGuestService(context: context)
-        services = [
-            ClipboardGuestService(context: context, clipboard: providers.clipboard, hostClipboard: hostClipboard),
-            notifications, pictures, defaults, systemInformation, appearance, debugging, tunnels, betaEnrollment
-        ]
+        var services: [GuestService] = []
+        // An isolated host never subscribes, polls or registers for the initial
+        // snapshot or relay. The offer dispatcher rejects unhandled file purposes.
+        // Existing guests start observing their clipboard only after a snapshot.
+        if endpoint == .guest || hostClipboard != nil {
+            services.append(ClipboardGuestService(context: context, clipboard: providers.clipboard, hostClipboard: hostClipboard))
+        }
+        self.services = services + [notifications, pictures, defaults, systemInformation, appearance, debugging, tunnels, betaEnrollment]
     }
 
     @discardableResult func start() -> Task<Void, Never> {
@@ -195,7 +203,7 @@ final class GuestSessionEngine {
         let token = UUID()
         context.session = token
         lifecycle.schedule { [self] in
-            let reply = try await context.connection.request(InitializeGuest(session: token, capabilities: [TunnelGuestService.capability, DebugGuestService.capability, DebugGuestService.provisioningCapability]), reply: InitializeGuestReply.self, timeout: context.requestTimeout)
+            let reply = try await context.connection.request(InitializeGuest(session: token, capabilities: [TunnelGuestService.capability, DebugGuestService.capability, DebugGuestService.provisioningCapability, DebugGuestService.preflightCapability]), reply: InitializeGuestReply.self, timeout: context.requestTimeout)
             try context.requireSession(token)
             context.hostCapabilities = reply.capabilities ?? []
             activate(notifications: reply.notifications)
@@ -207,6 +215,7 @@ final class GuestSessionEngine {
         invalidateSession()
         tunnels.guestSupportsTunnels = request.payload.capabilities?.contains(TunnelGuestService.capability) == true
         debugging.available = request.payload.capabilities?.contains(DebugGuestService.capability) == true
+        debugging.supportsPreflight = request.payload.capabilities?.contains(DebugGuestService.preflightCapability) == true
         debugging.supportsProvisioning = request.payload.capabilities?.contains(DebugGuestService.provisioningCapability) == true
         let token = request.payload.session
         context.session = token

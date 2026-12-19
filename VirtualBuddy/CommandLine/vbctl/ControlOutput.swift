@@ -2,12 +2,21 @@ import Foundation
 
 /// Turns what the app answered into what the tool prints.
 enum ControlOutput {
-    static func json(_ payload: ControlPayload) throws -> String {
+    private static func jsonEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
 
+    static func json(_ address: GuestNetworkAddress) throws -> String {
+        String(decoding: try jsonEncoder().encode(address), as: UTF8.self)
+    }
+
+    static func json(_ payload: ControlPayload) throws -> String {
+        let encoder = jsonEncoder()
         let data: Data = switch payload {
+        case .screen(let screen): try encoder.encode(screen)
         case .message(let message): try encoder.encode(["message": message])
         case .machines(let value): try encoder.encode(value)
         case .machine(let value): try encoder.encode(value)
@@ -20,6 +29,7 @@ enum ControlOutput {
         case .display(let value): try encoder.encode(value)
         case .shares(let value): try encoder.encode(value)
         case .network(let value): try encoder.encode(value)
+        case .networkSnapshot(let value): try encoder.encode(value)
         case .usb(let value): try encoder.encode(value)
         case .baseImages(let value): try encoder.encode(value)
         case .baseImage(let value): try encoder.encode(value)
@@ -45,6 +55,8 @@ enum ControlOutput {
 
     static func text(_ payload: ControlPayload) -> String {
         switch payload {
+        case .screen(let screen):
+            return screen.fingerprint?.uuidString ?? ""
         case .message(let message):
             return message
         case .machines(let machines):
@@ -91,6 +103,8 @@ enum ControlOutput {
             return table(["PATH", "NAME IN GUEST", "ACCESS", "STATE"], shares.map {
                 [$0.path, $0.name, $0.readOnly ? "read-only" : "read-write", $0.enabled ? "on" : "off"]
             })
+        case .networkSnapshot(let value):
+            return value.macAddress
         case .network(let network):
             var sections = [String]()
             if network.devices.isEmpty {
@@ -161,6 +175,7 @@ enum ControlOutput {
             ("State", machine.detail.map { "\(machine.state) (\($0))" } ?? machine.state),
             ("System", systemDescription(machine)),
             ("Guest app", machine.guest ?? "-"),
+            ("Clipboard", machine.clipboardSharingEnabled ? "sharing enabled" : "sharing disabled"),
             ("UUID", machine.uuid.uuidString),
             ("Path", machine.path)
         ]

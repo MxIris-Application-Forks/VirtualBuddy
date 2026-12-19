@@ -34,11 +34,17 @@ import Combine
 
     private var cancellables = Set<AnyCancellable>()
 
-    private lazy var debugBroker = DebugBroker(library: library)
+    private lazy var debugBroker = DebugBroker(library: library, interaction: interaction)
+
+    private lazy var interaction = VMInteractionService(automation: VMAutomationService(library: library, sessionManager: sessionManager),
+                                                        security: .shared)
+    private lazy var commandHandler = ControlRequestHandler(interaction: interaction)
+    private lazy var mcpServer = MCPControlServer(interaction: interaction, activity: debugBroker.activity)
+    private var automationMonitor: AutomationAccessMonitor?
 
     private lazy var controlServer: ControlServer = {
-        let handler = ControlRequestHandler(automation: VMAutomationService(library: library, sessionManager: sessionManager))
-        return ControlServer {
+        let handler = commandHandler
+        return ControlServer(permissionCheck: handler.permissionCheck) {
             try CommandLineAccess.requireEnabled()
         } handler: { request, report in
             try await handler.handle(request, report: report)
@@ -57,6 +63,8 @@ import Combine
         XcodeDebugSetup.observeCachePreparation()
         commandLineAccess.onChange = { [weak self] enabled in self?.setAcceptsCommandLineConnections(enabled) }
         setAcceptsCommandLineConnections(commandLineAccess.isEnabled)
+        automationMonitor = AutomationAccessMonitor { [weak self] in self?.refreshAutomationAccess() }
+        refreshAutomationAccess()
         CommandLineToolInstaller.current.repairIfNeeded()
         GuestAdditionsDiskImage.default.$state.sink { state in
             switch state {
@@ -85,6 +93,7 @@ import Combine
 
     /// The debugger socket exists only while developer features are enabled and allowed.
     private func setAcceptsDebugRuns(_ accepts: Bool) {
+        debugBroker.reauthorizeAutomation()
         guard accepts else { return debugBroker.stopListening() }
 
         do {
@@ -96,7 +105,10 @@ import Combine
 
     /// The control socket exists only while command-line access is enabled and allowed.
     private func setAcceptsCommandLineConnections(_ accepts: Bool) {
-        guard accepts else { return controlServer.stop() }
+        guard accepts else {
+            interaction.clearScreenHistory(for: .commandLine)
+            return controlServer.stop()
+        }
 
         do {
             try controlServer.start()
@@ -105,7 +117,19 @@ import Combine
         }
     }
 
+    private func refreshAutomationAccess() {
+        debugBroker.reauthorizeAutomation()
+        controlServer.reauthorize()
+        interaction.pruneScreenHistory()
+        do {
+            try mcpServer.refresh()
+        } catch {
+            logger.error("Couldn't start MCP access: \(error.localizedDescription)")
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        mcpServer.stop()
         debugBroker.stop()
         controlServer.stop()
     }

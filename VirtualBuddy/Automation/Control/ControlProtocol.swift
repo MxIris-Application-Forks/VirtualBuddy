@@ -6,7 +6,24 @@ import VirtualWormhole
 /// Both ends are the same executable, so the types below only have to agree with themselves. The version is there
 /// for the one case where they don't: a tool from an updated app talking to a copy of the app that's still running.
 enum ControlProtocol {
-    static let version = 1
+    // An older app must never silently ignore a request for clipboard isolation.
+    static let version = 7
+
+    /// Includes Vision's first recognition pass after launching the app.
+    static let shutdownTimeout = 120
+
+    /// A day. A command that should wait for as long as the tool runs leaves the timeout out.
+    static let maximumTimeout: Double = 86_400
+
+    /// The app checks this for every request, because a timeout that can't be represented as a duration would stop the app.
+    static func validateTimeout(_ value: Double?) throws {
+        guard let value else { return }
+        guard value.isFinite, value > 0, value <= maximumTimeout else {
+            throw ControlError(.failure, "Use a timeout greater than zero and up to \(Int(maximumTimeout)) seconds, or leave it out to wait indefinitely.")
+        }
+    }
+
+    static let screenshotByteLimit = 128 * 1024 * 1024
 
     /// The socket's folder is in `/tmp` because Darwin limits the length of Unix-domain socket addresses.
     static var runtimeDirectory: URL { URL(fileURLWithPath: "/private/tmp/vbctl-\(getuid())") }
@@ -31,7 +48,7 @@ enum ControlCommand: Codable, Sendable {
 
     case open(vm: String)
     case start(vm: String, options: ControlStartOptions)
-    case stop(vm: String, force: Bool, wait: Bool)
+    case stop(vm: String, force: Bool, wait: Bool, confirm: Bool)
     case pause(vm: String)
     case resume(vm: String)
     case save(vm: String)
@@ -47,12 +64,17 @@ enum ControlCommand: Codable, Sendable {
     case tunnelDecline(vm: String, request: String)
 
     case display(vm: String, change: ControlDisplayChange)
+    case input(vm: String, action: VMInput, observe: InputObservation? = nil, screenshot: Bool = false)
+    case capture(vm: String, request: ScreenCaptureRequest)
+    case screenshot(vm: String, fingerprintOnly: Bool = false)
+    case waitForScreen(vm: String, condition: AutomationRequest.ScreenCondition, screenshot: Bool)
 
     case shareList(vm: String)
     case shareAdd(vm: String, path: String, readOnly: Bool)
     case shareRemove(vm: String, path: String)
 
     case networkStatus(vm: String)
+    case networkSnapshot(vm: String, mac: String?)
     case networkReconnect(vm: String)
     case networkBridge(vm: String, interface: String)
 
@@ -70,7 +92,12 @@ struct ControlStartOptions: Codable, Sendable {
     var dfu = false
     var installDevice = false
     var discardSavedState = false
+    var noClipboard = false
     var waitForGuest = false
+    var waitFor: AutomationRequest.StartupWait = .running
+    var screenshot = false
+
+    var waitsForScreen: Bool { waitFor != .running }
 }
 
 enum ControlAppearanceChange: String, Codable, Sendable, CaseIterable {
@@ -91,6 +118,8 @@ struct ControlDisplayChange: Codable, Sendable {
 enum ControlReply: Codable, Sendable {
     /// Progress while a command waits. Any number of these come before the result.
     case event(String)
+    /// The optional PNG comes first, then frames and video. A control message is limited to 1 MiB.
+    case screen(ControlScreen, byteCount: Int)
     case success(ControlPayload)
     case failure(ControlError)
 }
@@ -136,6 +165,7 @@ struct ControlError: LocalizedError, Codable, Sendable, Equatable {
 }
 
 enum ControlPayload: Codable, Sendable {
+    case screen(ControlScreen)
     case message(String)
     case machines([ControlMachine])
     case machine(ControlMachineDetail)
@@ -148,9 +178,23 @@ enum ControlPayload: Codable, Sendable {
     case display(ControlDisplay)
     case shares([ControlShare])
     case network(ControlNetwork)
+    case networkSnapshot(ControlNetworkSnapshot)
     case usb([ControlUSBDevice])
     case baseImages([ControlBaseImage])
     case baseImage(ControlBaseImage)
+}
+
+struct ControlScreen: Codable, Sendable {
+    var width: Int?
+    var height: Int?
+    var fingerprint: UUID?
+    var timedOut: Bool
+    var guestAppConnected: Bool
+    var readiness: AutomationMachine.Readiness
+    var readinessSource: AutomationMachine.ReadinessSource?
+    /// Only attached locally. The socket carries the image outside the JSON envelope.
+    var png: Data?
+    var media: ScreenMedia?
 }
 
 struct ControlMachine: Codable, Sendable {
@@ -166,6 +210,7 @@ struct ControlMachine: Codable, Sendable {
     var osVersion: String?
     /// The base image that the virtual machine was created from, for the ones that were.
     var baseImage: String?
+    var clipboardSharingEnabled: Bool
 }
 
 struct ControlMachineDetail: Codable, Sendable {
@@ -249,6 +294,14 @@ struct ControlShare: Codable, Sendable {
     var name: String
     var readOnly: Bool
     var enabled: Bool
+}
+
+/// A single attached NAT device. The instance ID changes on every boot, even when the MAC is reused.
+struct ControlNetworkSnapshot: Codable, Sendable, Equatable {
+    let uuid: UUID
+    let instanceID: UUID
+    let index: Int
+    let macAddress: String
 }
 
 struct ControlNetwork: Codable, Sendable {

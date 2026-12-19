@@ -3,25 +3,26 @@ import Foundation
 
 /// Controls VirtualBuddy and its virtual machines from the command line.
 ///
-/// The tool is the app's own executable under another name. It does nothing by itself: every command is
-/// sent to the running app over the control socket, which only exists while command-line access is enabled.
+/// The tool is the app's own executable under another name. It requests VM state and changes from
+/// the running app over a local socket. The MCP server has its own socket and access switch.
 struct VBCtl: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "vbctl",
         abstract: "Control VirtualBuddy and its virtual machines.",
         discussion: """
-        Command-line access has to be enabled in VirtualBuddy Settings → Security. VirtualBuddy is opened in the \
+        Enable command-line access (or MCP access for 'vbctl mcp') in VirtualBuddy Settings → Security. VirtualBuddy is opened in the \
         background when it isn't running.
 
-        A virtual machine is referred to by its name, its UUID or the path of its bundle.
+        Use a virtual machine's name, UUID or bundle path. When exactly one virtual machine is booted, \
+        you can use 'booted' instead, as in `vbctl status booted`.
 
         Exit codes: 1 failure, 3 command-line access unavailable, 4 not found or ambiguous, 5 wrong state, \
         6 guest app unavailable or feature unsupported, 7 timed out, 8 needs review or restricted by your organization.
         """,
         subcommands: [
-            List.self, Status.self, Library.self,
+            MCP.self, List.self, Status.self, Library.self,
             Open.self, Start.self, Stop.self, Pause.self, Resume.self, Save.self,
-            Guest.self, Tunnel.self, Display.self, Share.self, Network.self, USB.self,
+            Guest.self, Tunnel.self, Display.self, Input.self, Screenshot.self, WaitForScreen.self, ObserveScreen.self, RecordScreen.self, Share.self, Network.self, USB.self,
             Base.self, Create.self, Reset.self,
         ]
     )
@@ -43,7 +44,8 @@ struct ControlOptions: ParsableArguments {
     var noLaunch = false
 
     func validate() throws {
-        if let timeout, timeout <= 0 { throw ValidationError("The timeout has to be more than zero seconds.") }
+        do { try ControlProtocol.validateTimeout(timeout) }
+        catch { throw ValidationError(error.localizedDescription) }
     }
 
     /// Sends the command to the app and prints what it answers. Failures end the tool with the exit code that stands for them.
@@ -58,8 +60,22 @@ struct ControlOptions: ParsableArguments {
 
             if json {
                 print(try ControlOutput.json(payload))
+            } else if case .screen(let screen) = payload {
+                if let video = screen.media?.mp4 {
+                    try FileHandle.standardOutput.write(contentsOf: video)
+                } else if let png = screen.png {
+                    try FileHandle.standardOutput.write(contentsOf: png)
+                } else if screen.media != nil {
+                    print(try ControlOutput.json(payload))
+                } else if !screen.timedOut && !quiet {
+                    print(ControlOutput.text(payload))
+                }
             } else if !(quiet && ControlOutput.isConfirmation(payload)) {
                 print(ControlOutput.text(payload))
+            }
+
+            if case .screen(let screen) = payload, screen.timedOut {
+                throw ControlError(.timedOut, "Timed out waiting for the screen. Check the virtual machine’s window.")
             }
 
             if case .appearance(let appearance) = payload, let note = appearance.note, !quiet, !json {
@@ -75,13 +91,15 @@ struct ControlOptions: ParsableArguments {
         }
     }
 
-    private static func printError(_ text: String) {
+    static func printError(_ text: String) {
         FileHandle.standardError.write(Data((text + "\n").utf8))
     }
 }
 
 struct MachineArgument: ParsableArguments {
-    @Argument(help: ArgumentHelp("The virtual machine's name, UUID or bundle path.", valueName: "vm"))
+    static let help = "The virtual machine's name, UUID or bundle path, or 'booted' if exactly one VM is booted."
+
+    @Argument(help: ArgumentHelp(Self.help, valueName: "vm"))
     var machine: String
 
     var reference: String { VMReference.normalized(machine) }
@@ -126,7 +144,7 @@ extension VBCtl {
     struct Status: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Show the status of VirtualBuddy, or of a virtual machine.")
 
-        @Argument(help: ArgumentHelp("The virtual machine's name, UUID or bundle path. Shows the app's status when left out.", valueName: "vm"))
+        @Argument(help: ArgumentHelp("\(MachineArgument.help) Shows the app's status when left out.", valueName: "vm"))
         var machine: String?
 
         @OptionGroup var options: ControlOptions
@@ -158,7 +176,7 @@ extension VBCtl {
     struct Start: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Start a virtual machine.",
-            discussion: "Continues from the saved state if there is one, and resumes the virtual machine if it's paused. Returns once it's running.",
+            discussion: "Restores a saved session or resumes a paused virtual machine. Returns once running unless you request a wait.",
             aliases: ["boot"]
         )
 
@@ -176,31 +194,53 @@ extension VBCtl {
         @Flag(name: .long, help: "Delete the saved state instead of continuing from it.")
         var discardSavedState = false
 
+        @Flag(name: .long, help: "Keep the macOS guest’s clipboard separate for this run, including restores. Requires a new start if the VM is already sharing.")
+        var noClipboard = false
+
         @Flag(name: .long, help: "Wait until the VirtualBuddyGuest app in the virtual machine has connected.")
         var waitForGuest = false
 
+        @Option(help: "Return status when running (default), or wait for a screen and print its fingerprint. Screen waits require View access.")
+        var waitFor: AutomationRequest.StartupWait = .running
+
+        @OptionGroup var screen: ScreenWaitOptions
         @OptionGroup var options: ControlOptions
 
         func validate() throws {
             if recovery && dfu { throw ValidationError("A virtual machine can start in recovery mode or in DFU mode, not both.") }
+            if waitFor != .running {
+                guard !dfu && !waitForGuest else { throw ValidationError("Choose a screen wait without --dfu or --wait-for-guest.") }
+                try screen.validateOutput(options)
+            } else if screen.screenshot {
+                throw ValidationError("Use --screenshot with --wait-for display or --wait-for interactive.")
+            }
         }
 
-        func run() async throws {
+        var command: ControlCommand {
             let start = ControlStartOptions(
                 recovery: recovery,
                 dfu: dfu,
                 installDevice: installDevice,
                 discardSavedState: discardSavedState,
-                waitForGuest: waitForGuest
+                noClipboard: noClipboard,
+                waitForGuest: waitForGuest,
+                waitFor: waitFor,
+                screenshot: screen.screenshot
             )
-            try await options.run(.start(vm: machine.reference, options: start))
+            return .start(vm: machine.reference, options: start)
         }
+
+        func run() async throws { try await options.run(command) }
     }
 
     struct Stop: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Shut down a virtual machine.",
-            discussion: "Asks the guest to shut down, which it may take a while to do, or refuse."
+            discussion: """
+            The guest can refuse to shut down. Use --yes only on a trusted, unlocked macOS guest with an English desktop. \
+            VirtualBuddy looks for the new power dialog and clicks Shut Down once. This requires Control permission. \
+            Save prompts and other dialogs are left alone.
+            """
         )
 
         @OptionGroup var machine: MachineArgument
@@ -211,9 +251,18 @@ extension VBCtl {
         @Flag(name: .long, help: "Wait until the virtual machine has shut down.")
         var wait = false
 
+        @Flag(name: .shortAndLong, help: "Confirm the macOS power dialog and wait for shutdown (default timeout: \(ControlProtocol.shutdownTimeout) seconds). Incompatible with --force.")
+        var yes = false
+
         @OptionGroup var options: ControlOptions
 
-        func run() async throws { try await options.run(.stop(vm: machine.reference, force: force, wait: wait)) }
+        func validate() throws {
+            guard !force || !yes else { throw ValidationError("Choose either --yes or --force.") }
+        }
+
+        var command: ControlCommand { .stop(vm: machine.reference, force: force, wait: wait || yes, confirm: yes) }
+
+        func run() async throws { try await options.run(command) }
     }
 
     struct Pause: AsyncParsableCommand {
@@ -501,7 +550,7 @@ extension VBCtl {
     struct Network: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Manage the network of a running virtual machine.",
-            subcommands: [NetworkStatus.self, NetworkReconnect.self, NetworkBridge.self]
+            subcommands: [NetworkStatus.self, NetworkIP.self, NetworkWaitForSSH.self, NetworkReconnect.self, NetworkBridge.self]
         )
     }
 

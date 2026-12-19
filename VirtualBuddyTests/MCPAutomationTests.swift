@@ -1,0 +1,555 @@
+import Foundation
+import Testing
+@testable import VirtualBuddy
+@testable import VirtualCore
+
+private extension VMInteractionService {
+    var cli: ControlRequestHandler { ControlRequestHandler(interaction: self) }
+
+    func permits(_ request: ControlRequest) -> Bool {
+        cli.permissionCheck(for: request)()
+    }
+}
+
+@MainActor
+struct MCPAutomationTests {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let suite = "MCPAutomationTests.\(UUID().uuidString)"
+
+    private func withLibrary(
+        duplicate: Bool = false, allowAnyAgent: Bool = true, secondName: String? = nil,
+        shareClipboard: Bool = true,
+        body: (MCPControlServer, VMInteractionService, VBVirtualMachine, VBVirtualMachine) async throws -> Void
+    ) async throws {
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        var first = try VBVirtualMachine(bundleURL: root.appendingPathComponent("Allowed.vbvm"), isNewInstall: true)
+        first.configuration.clipboardSharingEnabled = shareClipboard
+        try first.saveMetadata()
+        // A name-first lookup of the UUID would incorrectly resolve this other VM.
+        let second = try VBVirtualMachine(bundleURL: root.appendingPathComponent("\(secondName ?? first.uuid.uuidString).vbvm"), isNewInstall: true)
+        try second.saveMetadata()
+        if duplicate { try FileManager.default.copyItem(at: first.bundleURL, to: root.appendingPathComponent("Copy.vbvm")) }
+        let settings = VBSettingsContainer(with: try #require(UserDefaults(suiteName: suite)))
+        settings.settings.libraryURL = root
+        let library = VMLibraryController(settingsContainer: settings)
+        let security = SecuritySettingsSession(storage: .inMemory()) { _ in }
+        try await security.unlock()
+        if allowAnyAgent { try security.setAllowsAnyMCPAgent(true) }
+        try security.setAccess(.view, for: AutomationIdentity(first))
+        let automation = VMAutomationService(library: library, sessionManager: .shared)
+        let service = VMInteractionService(automation: automation, security: security)
+        let server = MCPControlServer(interaction: service, enabled: { true })
+        try await body(server, service, first, second)
+    }
+
+    @Test func bootedRequiresExactlyOneRegisteredVMAndReservesTheName() async throws {
+        try await withLibrary(secondName: "Booted") { _, service, first, second in
+            let automation = service.automation
+            let library = automation.library
+            let handler = service.cli
+            let status = ControlRequest(command: .status(vm: "booted"))
+
+            await #expect {
+                try await handler.handle(status) { _ in }
+            } throws: { ($0 as? ControlError)?.code == .notFound }
+
+            let one = VMInstance(with: try automation.virtualMachine(named: first.name), library: library) { _, _ in }
+            library.registerBootedVM(one)
+            defer { library.unregisterBootedVM(one) }
+            guard case .machine(let detail) = try await handler.handle(status, report: { _ in }) else {
+                Issue.record("Expected the booted virtual machine's status" as Comment)
+                return
+            }
+            #expect(detail.machine.uuid == first.uuid)
+            #expect(try automation.virtualMachine(matching: "BOOTED").uuid == first.uuid)
+            #expect(try automation.virtualMachine(matching: second.uuid.uuidString).uuid == second.uuid)
+            #expect(try automation.virtualMachine(matching: second.bundleURL.path).uuid == second.uuid)
+
+            let screenshot = ControlRequest(command: .screenshot(vm: "booted"))
+            let check = handler.permissionCheck(for: screenshot)
+            #expect(check())
+
+            let two = VMInstance(with: try automation.virtualMachine(named: second.name), library: library) { _, _ in }
+            library.registerBootedVM(two)
+            defer { library.unregisterBootedVM(two) }
+            await #expect {
+                try await handler.handle(status) { _ in }
+            } throws: { ($0 as? ControlError)?.code == .ambiguous }
+            #expect(!service.permits(screenshot))
+            #expect(check())
+            try service.security.setAccess(.off, for: AutomationIdentity(first))
+            #expect(!check())
+        }
+    }
+
+    @Test func unidentifiedAgentsCannotDiscoverMachinesOrReadStatusByDefault() async throws {
+        try await withLibrary(allowAnyAgent: false) { server, service, vm, _ in
+            #expect(try await self.denied(server, .init(action: .list)))
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .status)))
+            let identity = try AutomationIdentity(vm)
+            #expect(service.security.recentAutomationRequests(for: identity).isEmpty)
+        }
+    }
+
+    @Test func discoveryIsFilteredAndNeverResolvesUUIDsAsNames() async throws {
+        try await withLibrary { server, service, allowed, other in
+            let (reply, _) = try await server.handle(.init(action: .list))
+            guard case .machines(let list) = reply else { Issue.record("Expected list" as Comment); return }
+            #expect(list.map(\.uuid) == [allowed.uuid])
+            let description = String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
+            #expect(!description.contains(self.root.path))
+            #expect(!description.contains(other.uuid.uuidString))
+            let (status, _) = try await server.handle(.init(vm: allowed.uuid, action: .status))
+            guard case .status(let vm) = status else { Issue.record("Expected status" as Comment); return }
+            #expect(vm.name == allowed.name)
+            #expect(vm.access == "view")
+            #expect(!vm.displayReady)
+            #expect(!vm.guestAppConnected)
+            #expect(vm.readiness == .unavailable)
+            #expect(vm.readinessSource == nil)
+            #expect(try await self.denied(server, .init(vm: other.uuid, action: .status)))
+            #expect(try await self.denied(server, .init(action: .status)))
+            let (pinned, _) = try await server.handle(.init(vm: other.uuid, action: .list))
+            guard case .machines(let filtered) = pinned else { Issue.record("Expected list" as Comment); return }
+            #expect(filtered.isEmpty)
+            var incompatible = AutomationRequest(action: .list)
+            incompatible.version += 1
+            #expect(try await self.denied(server, incompatible))
+            let disabled = MCPControlServer(interaction: service, enabled: { false })
+            #expect(try await self.denied(disabled, .init(action: .list)))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func sameStatusHasDifferentDisclosureAndHistory(shareClipboard: Bool) async throws {
+        try await withLibrary(shareClipboard: shareClipboard) { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let payload = try await service.cli.handle(.init(command: .status(vm: vm.name))) { _ in }
+            let (reply, _) = try await server.handle(.init(vm: vm.uuid, action: .status))
+            guard case .machine(let cli) = payload, case .status(let mcp) = reply else {
+                Issue.record("Expected both interfaces to report VM status." as Comment)
+                return
+            }
+            #expect(cli.machine.uuid == mcp.uuid)
+            #expect(cli.machine.state == mcp.state)
+            #expect(cli.machine.clipboardSharingEnabled == shareClipboard)
+            #expect(mcp.clipboardSharingEnabled == shareClipboard)
+            #expect(ControlOutput.text(payload).contains(shareClipboard ? "sharing enabled" : "sharing disabled"))
+            #expect(cli.machine.state == "not-installed")
+            let listed = try #require(service.automation.library.virtualMachines.first { $0.uuid == vm.uuid })
+            #expect(cli.machine.path == listed.bundleURL.path)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let encoded = String(decoding: try encoder.encode(mcp), as: UTF8.self)
+            #expect(!encoded.contains(cli.machine.path))
+            #expect(!encoded.contains(self.root.lastPathComponent))
+            let history = service.security.recentAutomationRequests(for: identity)
+            #expect(history.map(\.operation) == [.status])
+            #expect(history.map(\.source) == [.mcp(clientName: nil)])
+        }
+    }
+
+    @Test func macClipboardSharingRequiresGuestCommunication() async throws {
+        try await withLibrary { _, service, vm, _ in
+            var machine = vm
+            machine.configuration.guestAppVersion = "legacy"
+            #expect(!service.automation.status(of: machine, interface: .commandLine).clipboardSharingEnabled)
+            machine.configuration.guestAppVersion = nil
+            machine.configuration.guestAdditionsEnabled = false
+            #expect(!service.automation.status(of: machine, interface: .mcp).clipboardSharingEnabled)
+        }
+    }
+
+    @Test func isolationFlagRejectsLinuxBeforeOpeningASession() async throws {
+        try await withLibrary { _, service, vm, _ in
+            var linux = vm
+            linux.configuration.systemType = .linux
+            let context = VMOperationContext(vm: linux, source: .commandLine) { true }
+            await #expect {
+                try await service.start(context, isolateClipboard: true, waitFor: .running, timeout: nil, includePNG: false)
+            } throws: { error in
+                let failure = error as? VMLifecycleFailure
+                return (failure?.underlying as? ControlError)?.code == .unsupported
+            }
+            #expect(service.automation.controller(for: linux) == nil)
+        }
+    }
+
+    @Test func lifecycleFailuresKeepCLIDetailsPrivateAndAuditOnlyMCP() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            try service.security.setAccess(.control, for: identity)
+            let noSession = "The virtual machine isn’t running."
+            let requests: [(ControlCommand, AutomationRequest.Action, String)] = [
+                (.start(vm: vm.name, options: .init()), .start(waitFor: .interactive, timeout: 60), "Finish installation in VirtualBuddy first."),
+                (.pause(vm: vm.name), .pause, noSession),
+                (.resume(vm: vm.name), .resume, noSession),
+                (.stop(vm: vm.name, force: false, wait: false, confirm: false), .shutdown, noSession)
+            ]
+            for (command, action, message) in requests {
+                await #expect {
+                    try await service.cli.handle(.init(command: command)) { _ in }
+                } throws: { error in
+                    guard let error = error as? ControlError else { return false }
+                    return error.code == .invalidState && error.message.contains(vm.name)
+                }
+                await #expect {
+                    try await server.handle(.init(vm: vm.uuid, action: action))
+                } throws: { ($0 as? AutomationFailure)?.message == message }
+            }
+            let history = service.security.recentAutomationRequests(for: identity)
+            #expect(history.map(\.operation) == [.shutdown, .resume, .pause, .start])
+            #expect(history.allSatisfy { $0.source == .mcp(clientName: nil) })
+        }
+    }
+
+    @Test func revokedContextCannotStartAnInteractionOrRecordActivity() async throws {
+        try await withLibrary { _, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            try service.security.setAccess(.control, for: identity)
+            let context = VMOperationContext(vm: vm, source: .mcp(clientName: "Test")) { false }
+            await #expect {
+                try await service.pause(context)
+            } throws: { ($0 as? ControlError)?.code == .accessDisabled }
+            await #expect {
+                try await service.input(.key("return"), in: context, timeout: nil)
+            } throws: { ($0 as? ControlError)?.code == .accessDisabled }
+            await #expect {
+                try await service.screen(context, condition: nil, timeout: 0, includePNG: true)
+            } throws: { ($0 as? ControlError)?.code == .accessDisabled }
+            #expect(service.security.recentAutomationRequests(for: identity).isEmpty)
+        }
+    }
+
+    @Test func debuggingRequiresControlAndFolderAuthorization() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let project = DebugProject(workspace: self.root.appendingPathComponent("Private.xcodeproj").path, scheme: "App")
+            let check = AutomationRequest(vm: vm.uuid, action: .debug(project, create: false))
+            let create = AutomationRequest(vm: vm.uuid, action: .debug(project, create: true))
+            #expect(try await self.denied(server, check))
+            #expect(try await self.denied(server, create))
+            try service.security.setAccess(.control, for: AutomationIdentity(vm))
+            let (reply, _) = try await server.handle(create)
+            guard case .debug(let status) = reply else { Issue.record("Expected a preflight response" as Comment); return }
+            #expect(status.configuration == "permissionRequired")
+            #expect(!status.created && !status.ready && status.bindingID == nil)
+            #expect(!FileManager.default.fileExists(atPath: project.workspace))
+        }
+    }
+
+    private func denied(_ server: MCPControlServer, _ request: AutomationRequest) async throws -> Bool {
+        do {
+            _ = try await server.handle(request)
+            return false
+        } catch is AutomationFailure {
+            return true
+        }
+    }
+
+    @Test func screenMediaAndObservedInputRespectAccessAndPause() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let capture = ScreenCaptureRequest.record(duration: 2, fps: 5)
+            let observe = ScreenCaptureRequest.observe(duration: 2, fps: 3, recent: true)
+            let feedback = InputObservation(until: .stableAfterChange, frames: 3)
+            let input = ControlRequest(command: .input(vm: vm.name, action: .key("return"), observe: feedback))
+            let movie = ControlRequest(command: .capture(vm: vm.name, request: capture))
+            let history = ControlRequest(command: .capture(vm: vm.name, request: observe))
+            #expect(service.permits(movie))
+            #expect(service.permits(history))
+            #expect(!service.permits(input))
+            let action = AutomationRequest.Action.input(.key("return"), geometry: nil, observe: feedback)
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: action)))
+            // Authorized even though the stopped guest can't supply frames.
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .capture(capture))))
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .capture(observe))))
+            #expect(service.security.recentAutomationRequests(for: identity).map(\.operation) == [.observeScreen, .recordScreen])
+            try service.security.setAccess(.control, for: identity)
+            #expect(service.permits(input))
+            service.security.pauseAutomation(for: identity)
+            #expect(!service.permits(movie))
+            #expect(!service.permits(history))
+            #expect(!service.permits(input))
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .capture(capture))))
+            #expect(service.security.recentAutomationRequests(for: identity).count == 2)
+            try service.security.resumeAutomation(for: identity)
+            #expect(service.permits(movie))
+            try service.security.setAccess(.off, for: identity)
+            #expect(!service.permits(history))
+        }
+    }
+
+    @Test func viewControlAndRevocationApplyToBothInterfaces() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let key = VMInput.key("return")
+            let screenshot = ControlRequest(command: .screenshot(vm: vm.name))
+            let input = ControlRequest(command: .input(vm: vm.name, action: key))
+            let wait = ControlRequest(command: .waitForScreen(vm: vm.name, condition: .stable, screenshot: false))
+            let start = ControlRequest(command: .start(vm: vm.name, options: .init(waitFor: .interactive)))
+            #expect(service.permits(wait))
+            #expect(service.permits(start))
+            #expect(service.permits(screenshot))
+            #expect(!service.permits(input))
+            for action in [AutomationRequest.Action.start(waitFor: .interactive, timeout: 60), .shutdown, .pause, .resume, .input(key, geometry: nil)] {
+                #expect(action.permission == .control)
+                #expect(try await self.denied(server, .init(vm: vm.uuid, action: action)))
+            }
+            try service.security.setAccess(.control, for: AutomationIdentity(vm))
+            #expect(service.permits(input))
+            let identity = try AutomationIdentity(vm)
+            service.security.lock()
+            service.security.pauseAutomation(for: identity)
+            #expect(!service.permits(screenshot))
+            #expect(!service.permits(input))
+            #expect(!service.permits(wait))
+            #expect(!service.permits(start))
+            #expect(service.permits(.init(command: .start(vm: vm.name, options: .init()))))
+            #expect(service.permits(.init(command: .start(vm: vm.name, options: .init(waitForGuest: true)))))
+            #expect(service.permits(.init(command: .start(vm: vm.name, options: .init(noClipboard: true)))))
+            #expect(!service.permits(.init(command: .start(vm: vm.name, options: .init(noClipboard: true, waitFor: .interactive)))))
+            await #expect(throws: ControlError.self) {
+                try await service.cli.handle(.init(command: .waitForScreen(vm: vm.name, condition: .stable, screenshot: false), timeout: 3)) { _ in }
+            }
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .status)))
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .resume)))
+            let (reply, _) = try await server.handle(.init(action: .list))
+            guard case .machines(let paused) = reply else { Issue.record("Expected list" as Comment); return }
+            #expect(paused.isEmpty)
+            try service.security.resumeAutomation(for: identity)
+            #expect(service.permits(screenshot))
+            #expect(service.permits(input))
+            #expect(try await !self.denied(server, .init(vm: vm.uuid, action: .status)))
+        }
+    }
+
+    @Test func screenWaitUsesViewPermissionAndValidatesLimitsBeforeStarting() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let wait = AutomationRequest(vm: vm.uuid, action: .waitForScreen(.stable, timeout: 1))
+            #expect(wait.action.permission == .view)
+            // A permitted request is audited once even if the machine is stopped.
+            #expect(try await self.denied(server, wait))
+            #expect(service.security.recentAutomationRequests(for: identity).map(\.operation) == [.waitForScreen])
+            service.security.pauseAutomation(for: identity)
+            #expect(try await self.denied(server, wait))
+            try service.security.resumeAutomation(for: identity)
+            try service.security.setAccess(.control, for: identity)
+            for invalid in [0, 91, Int.max] {
+                #expect(try await self.denied(server, .init(vm: vm.uuid, action: .waitForScreen(.interactive, timeout: invalid))))
+                #expect(try await self.denied(server, .init(vm: vm.uuid, action: .start(waitFor: .running, timeout: invalid))))
+            }
+            #expect(service.security.recentAutomationRequests(for: identity).count == 1)
+        }
+    }
+
+    @Test func onlyAuthorizedRequestsAppearInTheTargetMachineHistory() async throws {
+        try await withLibrary { server, service, vm, hidden in
+            let identity = try AutomationIdentity(vm)
+            let other = try AutomationIdentity(hidden)
+            _ = try await server.handle(.init(action: .list))
+            _ = try await server.handle(.init(vm: vm.uuid, action: .status))
+            let request = AutomationRequest(vm: vm.uuid, action: .input(.type("sensitive"), geometry: nil))
+            #expect(try await self.denied(server, request))
+            #expect(service.security.recentAutomationRequests(for: identity).count == 2)
+            try service.security.setAccess(.control, for: identity)
+            // The VM is stopped. Authorized requests are recorded even when the guest can't act.
+            await #expect(throws: AutomationFailure.self) { try await server.handle(request) }
+            await #expect(throws: ControlError.self) { try await service.cli.handle(.init(command: .screenshot(vm: vm.name))) { _ in } }
+            let history = service.security.recentAutomationRequests(for: identity)
+            #expect(history.map(\.operation) == [.screenshot, .type, .status, .list])
+            #expect(history.map(\.source) == [.commandLine, .mcp(clientName: nil), .mcp(clientName: nil), .mcp(clientName: nil)])
+            #expect(service.security.recentAutomationRequests(for: other).isEmpty)
+        }
+    }
+
+    @Test func vmSettingsAuthenticateOneChangeWithoutUnlockingSecurity() async throws {
+        try await withLibrary { server, service, vm, other in
+            let identity = try AutomationIdentity(vm)
+            let library = service.automation.library
+            let session = service.security
+            try session.setCommandLineAccessEnabled(true)
+            session.lock()
+            await #expect(throws: Failure.self) {
+                try await session.changeAutomationAccess(.control, for: identity, replacing: .view, in: library, authenticateIfLocked: false, review: .confirmed)
+            }
+            #expect(!service.permits(.init(command: .input(vm: vm.name, action: .key("return")))))
+            try await session.changeAutomationAccess(.control, for: identity, replacing: .view, in: library, authenticateIfLocked: true, review: .confirmed)
+            #expect(!session.isUnlocked)
+            #expect(session.isCommandLineAccessEnabled)
+            #expect(!session.isMCPAccessEnabled)
+            #expect(session.permission(for: other) == .off)
+            #expect(throws: Failure.self) { try session.setMCPAccessEnabled(true) }
+            #expect(service.permits(.init(command: .input(vm: vm.name, action: .key("return")))))
+            let (reply, _) = try await server.handle(.init(vm: vm.uuid, action: .status))
+            guard case .status(let machine) = reply else { Issue.record("Expected status" as Comment); return }
+            #expect(machine.access == "control")
+
+            session.pauseAutomation(for: identity)
+            try await session.changeAutomationAccess(.view, for: identity, replacing: .control, in: library, authenticateIfLocked: true)
+            #expect(session.permission(for: vm) == .view)
+            #expect(session.isAutomationPaused(for: identity))
+            #expect(service.access(vm) == .off)
+            try await session.changeAutomationAccess(.off, for: identity, replacing: .view, in: library, authenticateIfLocked: true)
+            #expect(session.permission(for: vm) == .off)
+            #expect(!session.isUnlocked)
+            try await session.unlock()
+            try session.setAllowsAnyMCPAgent(false)
+            #expect(!session.hasGrants)
+        }
+    }
+
+    @Test func globallyDisabledInterfacesBlockIncreasesButAllowRevocation() async throws {
+        try await withLibrary(allowAnyAgent: false) { _, service, vm, other in
+            let session = service.security
+            let library = service.automation.library
+            let original = try AutomationIdentity(vm)
+            let second = try AutomationIdentity(other)
+            await #expect(throws: Failure.self) {
+                try await session.changeAutomationAccess(.control, for: original, replacing: .view, in: library,
+                                                          authenticateIfLocked: false, review: .dontShowAgain)
+            }
+            await #expect(throws: Failure.self) {
+                try await session.changeAutomationAccess(.view, for: second, replacing: .off, in: library,
+                                                          authenticateIfLocked: false, review: .confirmed)
+            }
+            #expect(!session.skipsAutomationConfirmation)
+            #expect(session.permission(for: vm) == .view)
+            #expect(session.permission(for: other) == .off)
+            try await session.changeAutomationAccess(.off, for: original, replacing: .view, in: library, authenticateIfLocked: false)
+            #expect(!session.hasGrants)
+        }
+    }
+
+    @Test func disablingTheLastInterfaceDuringAuthenticationCancelsTheIncrease() async throws {
+        try await withLibrary { _, service, vm, _ in
+            let storage = SecuritySettingsStorage.inMemory()
+            let settings = SecuritySettingsSession(storage: storage) { _ in }
+            try await settings.unlock()
+            try settings.setCommandLineAccessEnabled(true)
+            let editor = SecuritySettingsSession(storage: storage) { _ in
+                try settings.setCommandLineAccessEnabled(false)
+            }
+            let identity = try AutomationIdentity(vm)
+            await #expect(throws: Failure.self) {
+                try await editor.changeAutomationAccess(.view, for: identity, replacing: .off, in: service.automation.library,
+                                                        authenticateIfLocked: true, review: .dontShowAgain)
+            }
+            let saved = try storage.automationGrants()
+            #expect(saved.machines.isEmpty)
+            #expect(saved.skipConfirmation != true)
+        }
+    }
+
+    @Test func skippingConfirmationPersistsAcrossVMsWithoutGrantingOrUnlockingAnythingElse() async throws {
+        try await withLibrary { _, service, vm, other in
+            let library = service.automation.library
+            let storage = SecuritySettingsStorage.inMemory()
+            let session = SecuritySettingsSession(storage: storage) { _ in }
+            let first = try AutomationIdentity(vm)
+            let second = try AutomationIdentity(other)
+            try await session.unlock()
+            if #available(macOS 15, *) {
+                try session.setMCPAccessEnabled(true)
+            } else {
+                try session.setCommandLineAccessEnabled(true)
+            }
+            await #expect(throws: Failure.self) {
+                try await session.changeAutomationAccess(.view, for: first, replacing: .off, in: library, authenticateIfLocked: false)
+            }
+            try await session.changeAutomationAccess(.view, for: first, replacing: .off, in: library,
+                                                      authenticateIfLocked: false, review: .dontShowAgain)
+            #expect(session.skipsAutomationConfirmation)
+            #expect(session.permission(for: other) == .off)
+
+            var authentications = 0
+            let relaunched = SecuritySettingsSession(storage: storage) { _ in authentications += 1 }
+            #expect(relaunched.skipsAutomationConfirmation)
+            #expect(throws: Failure.self) { try relaunched.restoreAutomationConfirmations() }
+            await #expect(throws: Failure.self) {
+                try await relaunched.changeAutomationAccess(.control, for: second, replacing: .off, in: library, authenticateIfLocked: false)
+            }
+            try await relaunched.changeAutomationAccess(.control, for: second, replacing: .off, in: library, authenticateIfLocked: true)
+            #expect(authentications == 1)
+            #expect(!relaunched.isUnlocked)
+            #expect(relaunched.permission(for: other) == .control)
+            try await relaunched.unlock()
+            try relaunched.restoreAutomationConfirmations()
+            #expect(!relaunched.skipsAutomationConfirmation)
+            #expect(relaunched.permission(for: vm) == .view)
+            #expect(relaunched.permission(for: other) == .control)
+            await #expect(throws: Failure.self) {
+                try await relaunched.changeAutomationAccess(.control, for: first, replacing: .view, in: library, authenticateIfLocked: false)
+            }
+        }
+    }
+
+    @Test func cancelledOrOutdatedPermissionChangesCannotGrantAccess() async throws {
+        try await withLibrary { _, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let library = service.automation.library
+            let storage = SecuritySettingsStorage.inMemory()
+            let cancelled = SecuritySettingsSession(storage: storage) { _ in throw CancellationError() }
+            await #expect(throws: CancellationError.self) {
+                try await cancelled.changeAutomationAccess(.view, for: identity, replacing: .off, in: library, authenticateIfLocked: true, review: .dontShowAgain)
+            }
+            #expect(!cancelled.hasGrants)
+            #expect(!cancelled.skipsAutomationConfirmation)
+
+            let settings = SecuritySettingsSession(storage: storage) { _ in }
+            try await settings.unlock()
+            try settings.setCommandLineAccessEnabled(true)
+            try settings.setAccess(.view, for: identity)
+            let stale = SecuritySettingsSession(storage: storage) { _ in
+                // A user revokes the grant while the VM window is asking for authentication.
+                try settings.setAccess(.off, for: identity)
+            }
+            await #expect(throws: Failure.self) {
+                try await stale.changeAutomationAccess(.control, for: identity, replacing: .view, in: library, authenticateIfLocked: true, review: .dontShowAgain)
+            }
+            #expect(stale.permission(for: vm) == .off)
+            #expect(!stale.skipsAutomationConfirmation)
+            #expect(settings.effectiveAccess(for: identity) == .off)
+        }
+    }
+
+    @Test func duplicateIdentifierBlocksEvenTheApprovedOriginal() async throws {
+        try await withLibrary(duplicate: true) { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            try service.security.setCommandLineAccessEnabled(true)
+            await #expect(throws: Failure.self) {
+                try await service.security.changeAutomationAccess(.control, for: identity, replacing: .view,
+                                                                  in: service.automation.library, authenticateIfLocked: true, review: .confirmed)
+            }
+            #expect(!service.permits(.init(command: .screenshot(vm: vm.name))))
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .status)))
+            let (reply, _) = try await server.handle(.init(action: .list))
+            guard case .machines(let list) = reply else { Issue.record("Expected list" as Comment); return }
+            #expect(list.isEmpty)
+        }
+    }
+
+    @Test func screenshotsAndGesturesShareTheSameCoordinateSpace() throws {
+        let display = CGSize(width: 3024, height: 1660)
+        let image = DisplayGeometry.scaledSize(display)
+        #expect(image == CGSize(width: 1600, height: 878))
+        #expect(DisplayGeometry.scaledSize(.init(width: 800, height: 600)) == .init(width: 800, height: 600))
+        let drag = VMInput.drag(from: .init(x: 0, y: 0), to: .init(x: 1599, y: 877))
+        guard case .drag(let start, let end) = try drag.rescaled(from: image, to: display) else {
+            Issue.record("Expected a drag" as Comment)
+            return
+        }
+        #expect(start.x == 0 && start.y == 0)
+        #expect(end.x == 3023 && end.y == 1659)
+        let outside = VMInput.click(.init(x: 1600, y: 0), button: .left, count: 1, modifiers: [])
+        #expect(throws: ControlError.self) { try outside.rescaled(from: image, to: display) }
+    }
+
+    @Test func onlyTheSignedHelperCanServeAsTheMCPPeer() throws {
+        guard #available(macOS 15, *) else { return }
+        try VBCtl.MCP.verifyHelper(at: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/VirtualBuddyMCP"))
+        #expect(throws: POSIXError.self) { try VBCtl.MCP.verifyHelper(at: Bundle.main.bundleURL) }
+    }
+}
