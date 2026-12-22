@@ -43,9 +43,13 @@ VirtualBuddy is opened in the background when it isn't running. Pass `--no-launc
 | --- | --- |
 | `list` (`ls`) `[--running]` | Lists the virtual machines in the library. |
 | `status [<vm>]` | Shows the app's status, or the details of one virtual machine. |
+| `reserve <vm> …` | [Reserve the first available VM](#reserve-a-virtual-machine) in the order given. |
+| `reserve --base <base> [--create]` | Reserve an available linked VM. Add `--create` to provision a fresh disposable VM. Requires macOS 27. |
+| `renew` | Restart the reservation’s idle timeout. |
+| `release [--keep]`, `release --trash <vm-uuid>` | End a reservation. By default VirtualBuddy keeps borrowed VMs and moves disposable VMs to the Trash. |
 | `library` | Opens the library window. |
 | `open <vm>` | Opens a virtual machine's window without starting it. |
-| `start` (`boot`) `<vm>` | Starts a virtual machine, continuing from its saved state if it has one and resuming it if it's paused. `--recovery`, `--dfu` and `--install-device` choose how it starts. `--discard-saved-state` deletes the saved state first. [`--no-clipboard`](#keep-the-clipboard-separate) isolates a macOS guest’s clipboard. `--wait-for-guest` waits for VirtualBuddyGuest. Use [`--wait-for interactive`](VMInput.md#wait-for-the-screen-in-scripts) to wait for a usable screen or `--wait-for display` for the first frame. |
+| `start` (`boot`) `<vm>` | Starts a virtual machine, continuing from its saved state if it has one and resuming it if it's paused. Use [`--minimized`](#work-with-a-minimized-vm) to keep the window in the Dock. `--recovery`, `--dfu` and `--install-device` choose how it starts. `--discard-saved-state` deletes the saved state first. [`--no-clipboard`](#keep-the-clipboard-separate) isolates a macOS guest’s clipboard. `--wait-for-guest` waits for VirtualBuddyGuest. Use [`--wait-for interactive`](VMInput.md#wait-for-the-screen-in-scripts) to wait for a usable screen or `--wait-for display` for the first frame. |
 | `stop <vm> [--wait] [--yes]` | Asks the guest to shut down. `--wait` waits for guest shutdown. [`--yes`](#shut-down-a-macos-guest) confirms the macOS power dialog and implies `--wait`. |
 | `stop <vm> --force` | Stops the VM immediately, which can lose data. Incompatible with `--yes`. |
 | `pause <vm>`, `resume <vm>` | Pauses or resumes a virtual machine. |
@@ -58,10 +62,12 @@ VirtualBuddy is opened in the background when it isn't running. Pass `--no-launc
 | `tunnel enable\|disable\|remove <vm> <tunnel>` | Changes a tunnel, named by the end it listens on (`host:8080`) or the start of its ID. |
 | `tunnel decline <vm> <tunnel>` | Declines a tunnel that's waiting for review. |
 | `display <vm> [--size <w>x<h>] [--ppi <n>] [--auto-resize on\|off]` | Shows or changes the display. |
+| `window <vm> [--size <w>x<h>\|--match-display\|--point-accurate\|--fit-screen\|--minimize\|--restore]` | [Shows or resizes the open VM window](#resize-the-vm-window) in host points, or [minimizes and restores it](#work-with-a-minimized-vm). |
 | `screenshot <vm> [--fingerprint]` | Writes a PNG to standard output. Use `--fingerprint` to get just a reference for `--since`. Requires macOS 14.4 or later and [View or Control](VMInput.md). |
 | `wait-for-screen <vm> [--condition interactive\|changed\|stable] [--since <fingerprint>] [--screenshot]` | [Waits for an interactive screen, a change, or a stable image](VMInput.md#wait-for-the-screen-in-scripts). Requires macOS 14.4 or later and [View or Control](VMInput.md). |
 | `observe-screen <vm> [--duration <seconds>] [--fps <rate>] [--recent]` | Returns up to 12 timestamped JPEGs in JSON. Requires [View or Control](VMInput.md#observe-and-record-the-screen). |
-| `record-screen <vm> [--duration <seconds>] [--fps <rate>]` | Writes a silent MP4 to standard output. Add `--json` for the movie and up to six images of key screen changes. Requires [View or Control](VMInput.md#observe-and-record-the-screen). |
+| `record-screen <vm> [--duration <seconds>] [--fps <rate>] [--hide-cursor] [--output <path>]` | Writes a silent MP4 to standard output or [records a longer video to a file](#record-a-longer-video). Requires [View or Control](VMInput.md#observe-and-record-the-screen). |
+| `record-screen <vm> --stop` | Asks the active file recording to finish early. Wait for the original command to finish saving. |
 | `input key\|type\|move\|click\|drag\|scroll <vm> …` | Sends keyboard or pointer input. Add [`--observe stable_after_change`](VMInput.md#check-input-and-capture-motion-in-scripts) to wait for the result. Requires Control. |
 | `mcp [--vm <uuid>] [--no-launch]` | Runs the [local MCP server](VMInput.md#connect-an-mcp-client) over stdio on macOS 15 or later. Has its own access switch. |
 | `share list\|add\|remove <vm> [<path>] [--read-only]` | Manages shared folders. |
@@ -75,6 +81,71 @@ VirtualBuddy is opened in the background when it isn't running. Pass `--no-launc
 | `reset <vm>` | Resets a virtual machine to the base image it was created from, deleting everything it changed. |
 
 Changing the display, shared folders, network and USB devices applies to a running virtual machine. `vbctl help <command>` describes each command in full.
+
+### Work with a minimized VM
+
+```sh
+vbctl start Sequoia --minimized --wait-for interactive
+vbctl window Sequoia --json
+vbctl screenshot Sequoia > desktop.png
+vbctl window Sequoia --restore
+vbctl window Sequoia --minimize
+```
+
+Use `--minimized` to start in the Dock or minimize an existing session. Read `minimized` in the JSON result of `vbctl window`. A minimized VM still needs an open window and a graphical session. Keep your Mac awake.
+
+On macOS 27 or later, screen waits, screenshots, observations and recordings work while the VM stays minimized. On older hosts, restore the window for capture. Finish recording before changing the window state or size, then take a fresh screenshot for input.
+
+### Record a longer video
+
+`record-screen` includes the guest pointer by default when the VM makes it available, even with the window minimized. Screenshots taken during recording can also show the pointer. Use `--hide-cursor` to omit it from the recording, including short clips and their preview frames.
+
+With `--output` (or `-o`), choose a new file and a duration of 1–1800 seconds. The default is 3 seconds at 30 fps. Use `--fps` to choose 1–60 frames per second. With `--json`, the result contains `startedAt`, `duration`, `fps`, `width`, `height` and `byteCount`. The video stays out of the JSON.
+
+```sh
+vbctl record-screen Sequoia --duration 120 --output run.mp4 --json
+vbctl record-screen Sequoia --duration 15 --fps 60 --hide-cursor -o animation.mp4
+```
+
+The silent H.264 MP4 uses the guest display size, scaled down if needed to fit 3840 × 2160 pixels (2160 × 3840 in portrait). Dimensions are rounded to even pixels. Capture uses the VM window, so a small window can limit detail. For sharper text, [match the window to the display](#resize-the-vm-window) before recording.
+
+VirtualBuddy adjusts the target bitrate for the resolution, frame rate and requested duration. Longer runs can have less detail to stay within 1 GiB. If the encoder exceeds that limit, the command fails.
+
+The frame rate describes the movie timeline. The recorder repeats frames when the guest is idle or capture falls behind. This can happen more often when the window is minimized. File recordings don't populate `observe-screen --recent`.
+
+**Press Control-C to finish a file recording early and save what you've captured.** Keep the terminal open until `vbctl` finishes saving. With `--output`, a successful save exits with status 0 and `--json` reports the actual duration. Closing the terminal or killing the process can lose the recording.
+
+In scripts, you can start recording in the background and finish early with `--stop` once recording begins. Pass the same reservation to both commands when the VM is reserved.
+
+```sh
+vbctl record-screen Sequoia --duration 1800 -o proof.mp4 &
+recorder=$!
+while [ "$(vbctl status Sequoia --json | plutil -extract recordingToFile raw -o - -)" != true ]; do
+    kill -0 "$recorder" 2>/dev/null || { wait "$recorder"; exit 1; }
+    sleep 0.2
+done
+# Run your workload here.
+vbctl record-screen Sequoia --stop
+wait "$recorder"
+```
+
+Wait for the recording command to exit successfully before using the file or releasing the VM. The app encodes to private temporary storage. The tool saves the completed movie without replacing an existing file. Allow room for both copies during transfer. Losing access, releasing the reservation, disconnecting or changing the display can interrupt the recording. An interrupted transfer leaves the destination untouched.
+
+Without `--output`, clips are limited to 10 seconds at 1–10 fps (default 10) and fit within 1280 × 1280 pixels. Redirect standard output for an MP4 or add `--json` to include the movie and up to six JPEG previews. MCP’s `record_screen` uses the same limits.
+
+### Resize the VM window
+
+`vbctl window` measures the content area in points on your Mac, excluding the title bar and toolbar. It leaves the VM’s display settings alone. With automatic resizing on, the guest can adjust its resolution as the window changes.
+
+```sh
+vbctl window Sequoia --size 1280x720
+vbctl window Sequoia --match-display
+vbctl window Sequoia --json
+```
+
+`--match-display` works like **Window → Pixel Accurate**. For example, a configured resolution of 1920 × 1080 pixels calls for 960 × 540 points on a 2× display, even if the guest currently follows a larger window. Use `--point-accurate` for one host point per configured pixel or `--fit-screen` to fit the configured proportions to the available screen.
+
+Open the VM window first with `vbctl open Sequoia` if needed. To resize it, restore it from the Dock, exit full screen, and dismiss any sheets. The window is centered on its current screen. The result gives the actual size after window and screen limits. With `--json`, read `width`, `height`, and `backingScaleFactor`. Wait for the guest to adjust and take a fresh screenshot before sending pointer input.
 
 ### Keep the clipboard separate
 
@@ -165,6 +236,45 @@ vbctl reset "CI Runner"                              # back to how the base imag
 
 Every virtual machine created from a base image starts out with the same accounts, apps and settings, so sign out of iCloud and other services in the guest before creating the base image. `reset` can't be undone: it deletes everything the virtual machine changed, including its saved state.
 
+### Reserve a virtual machine
+
+Use a reservation when two jobs could pick the same VM. Enable command-line access once. Each job chooses its own candidates by name, UUID or bundle path.
+
+- `vbctl reserve Sequoia Sonoma --json` takes the first available VM in that order. Use a single reference to request one specific VM, including one with a saved state.
+- `vbctl reserve --base "Sequoia Clean" --json` borrows an available VM already linked to the given base. It keeps any changes left by earlier runs. Automatic selection skips saved sessions.
+- `vbctl reserve --base "Sequoia Clean" --create --json` always creates a stopped VM with its own identity and MAC addresses. It shares the base disk. Export anything you need before releasing it.
+
+The result includes `reservationID`, `vmUUID`, `name`, `created`, `expiresAt` and, for a linked VM, `baseUUID`. Pass the returned VM UUID to each command. Export `VBCTL_RESERVATION` in the job’s environment or pass `--reservation <id>` to override it for one command. Keep the ID out of logs.
+
+This example uses a trusted, unlocked macOS guest with Remote Login and [Control permission](VMInput.md#choose-who-can-do-what) for [`stop --yes`](#shut-down-a-macos-guest). The exit trap keeps the VM if a step fails.
+
+```sh
+set -eu
+claim=$(vbctl reserve --base "Sequoia Clean" --create --json)
+vm=$(printf '%s' "$claim" | plutil -extract vmUUID raw -o - -)
+VBCTL_RESERVATION=$(printf '%s' "$claim" | plutil -extract reservationID raw -o - -)
+export VBCTL_RESERVATION
+trap 'vbctl release --keep' EXIT
+
+vbctl start "$vm" --no-clipboard
+vbctl network wait-for-ssh "$vm" --timeout 90
+# Verify the guest, run the workload and copy out results.
+vbctl stop "$vm" --yes
+vbctl release
+trap - EXIT
+unset VBCTL_RESERVATION
+```
+
+**Between runs** you can use `vbctl reset "$vm"` on a stopped linked VM. This discards its changes and saved state. The VM keeps its identity and reservation. Reset does not undo writes to shared folders or external services.
+
+**On release** VirtualBuddy leaves borrowed machines alone. For a disposable VM, shut down without saving first. If it’s running or saved, `release` fails and you still own it. Use `release --keep` to leave a normal library VM for inspection. To remove a borrowed VM deliberately, use `release --trash "$vm"` with its exact UUID. Release never forces a shutdown.
+
+**On timeout** the default is one hour of inactivity. Set `reserve --ttl <seconds>` to change it. Owner commands refresh the timeout and keep the reservation alive while they run. For long builds or SSH-only work, call `vbctl renew` periodically. Closing the tool does not release a reservation. On expiry VirtualBuddy keeps borrowed VMs and trashes only verified, stopped, unsaved disposable VMs. A running or saved VM stays in the library even after it later stops.
+
+**While reserved** other scripts can see the state, `reserved`, `reservationExpiresAt` and `baseUUID` in `list` and `status`, without the reservation ID or guest details. MCP cannot see or control the VM. To interrupt a job and keep its VM, choose **Take Over** from the VM’s library context menu or window toolbar. The previous owner’s commands will fail. Reservations coordinate VirtualBuddy clients. They grant no new permissions and cannot prevent direct SSH connections or file access.
+
+**If the reservation journal is unreadable**, VirtualBuddy can’t verify which VMs are available. The JSON output of `list` and `status` marks them as reserved without an expiry and hides guest details. A reservation attempt reports the affected file. Use a compatible version of VirtualBuddy if another build wrote the file. If the file is damaged, stop any jobs using the library before restoring a known good backup. Deleting the journal would discard active reservations.
+
 ### Scripts
 
 Add `--json` to any command for output that's meant to be parsed, `--quiet` to leave out progress and confirmations, and `--timeout <seconds>` to limit how long a command waits, up to 86,400 seconds (one day). Without a timeout, commands wait indefinitely unless they specify a default. Errors go to standard error, as JSON with a `code` and a `message` when `--json` is used.
@@ -179,6 +289,8 @@ Add `--json` to any command for output that's meant to be parsed, `--quiet` to l
 | 6 | VirtualBuddyGuest isn't connected, or the feature isn't supported. |
 | 7 | Timed out. |
 | 8 | A review is needed in VirtualBuddy, or your organization doesn't allow it. |
+| 9 | `busy`. No candidate is available, or another job owns the VM. |
+| 10 | `reservationLost`. The ID is stale or does not match the VM. Stop the job and acquire a new reservation before continuing. |
 | 64 | The command was written incorrectly. |
 
 Commands never wait for a decision in the app. A start that would normally ask something, such as what to do with a saved state that the chosen boot options can't continue from, fails with an explanation of what to pass or where to decide.

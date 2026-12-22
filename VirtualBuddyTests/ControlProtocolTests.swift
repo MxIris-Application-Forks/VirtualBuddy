@@ -148,6 +148,8 @@ struct ControlProtocolTests {
         #expect(codes[6] == [.guestUnavailable, .unsupported])
         #expect(codes[7] == [.timedOut])
         #expect(codes[8] == [.reviewRequired, .restrictedByOrganization])
+        #expect(codes[9] == [.busy])
+        #expect(codes[10] == [.reservationLost])
         // 0 is success, 2 is taken by shells and 64 by the argument parser.
         #expect(Set(codes.keys).isDisjoint(with: [0, 2, 64]))
     }
@@ -191,6 +193,74 @@ struct ControlProtocolTests {
         #expect(throws: AutomationFailure.self) { try media.validatedByteCount() }
         media.videoByteCount = ScreenMedia.byteLimit
         #expect(throws: AutomationFailure.self) { try media.validatedByteCount() }
+    }
+
+    @Test func fileRecordingUsesItsOwnLimitsAndKeepsPathsLocal() throws {
+        let path = "/private/tmp/evidence.mp4"
+        let record = try VBCtl.RecordScreen.parse(["booted", "--output", path, "--duration", "1800", "--fps", "5", "--json"])
+        let request = ControlRequest(command: record.command)
+        let data = try JSONEncoder().encode(request)
+        #expect(!String(decoding: data, as: UTF8.self).contains("evidence.mp4"))
+        guard case .recordToFile("booted", 1800, 5, true) = try JSONDecoder().decode(ControlRequest.self, from: data).command else {
+            Issue.record("Missing recording options" as Comment)
+            return
+        }
+        #expect(request.command.target == "booted")
+        let stop = try VBCtl.RecordScreen.parse(["booted", "--stop"])
+        #expect(stop.command.target == "booted")
+        for flags in [["--duration", "0"], ["--duration", "1801"], ["--fps", "0"], ["--fps", "61"], ["--stop"], ["--timeout", "22"]] {
+            #expect(throws: Error.self) { try VBCtl.RecordScreen.parse(["Test", "-o", path] + flags) }
+        }
+        #expect(throws: Error.self) { try VBCtl.RecordScreen.parse(["Test", "--stop", "--duration", "3"]) }
+        #expect(throws: Error.self) { try VBCtl.RecordScreen.parse(["Test", "--stop", "--hide-cursor"]) }
+        #expect(!ScreenCaptureRequest.record(duration: 11, fps: 1).isValid)
+    }
+
+    @Test func higherFrameRatesAreExclusiveToFileRecordings() throws {
+        let file = try VBCtl.RecordScreen.parse(["Test", "-o", "run.mp4"])
+        #expect(file.fps == 30)
+        let fast = try VBCtl.RecordScreen.parse(["Test", "-o", "run.mp4", "--fps", "60"])
+        guard case .recordToFile("Test", 3, 60, true) = fast.command else {
+            Issue.record("Expected a 60 fps file recording" as Comment)
+            return
+        }
+        #expect(try VBCtl.RecordScreen.parse(["Test", "--json"]).fps == 10)
+        #expect(throws: Error.self) { try VBCtl.RecordScreen.parse(["Test", "--json", "--fps", "11"]) }
+        #expect(!ScreenCaptureRequest.record(duration: 1, fps: 30).isValid)
+        #expect(!ScreenCaptureRequest.observe(duration: 1, fps: 11, recent: false).isValid)
+    }
+
+    @Test(arguments: [false, true])
+    func guestCursorVisibilitySurvivesTheControlSocket(hide: Bool) throws {
+        let args = ["Test", "--json"] + (hide ? ["--hide-cursor"] : [])
+        for file in [false, true] {
+            let record = try VBCtl.RecordScreen.parse(args + (file ? ["-o", "run.mp4"] : []))
+            let data = try JSONEncoder().encode(ControlRequest(command: record.command))
+            let command = try JSONDecoder().decode(ControlRequest.self, from: data).command
+            switch command {
+            case .recordToFile("Test", _, _, let show) where file,
+                 .capture("Test", .record, let show) where !file:
+                #expect(show == !hide)
+            default:
+                Issue.record("Expected a recording request" as Comment)
+            }
+        }
+    }
+
+    @Test func minimizedStartupAndWindowActionsAreExplicit() throws {
+        let start = try VBCtl.Start.parse(["Test", "--minimized", "--wait-for", "interactive"])
+        guard case .start("Test", let options) = start.command else {
+            Issue.record("Expected start options" as Comment)
+            return
+        }
+        #expect(options.minimized && options.waitsForScreen)
+        #expect(try !VBCtl.Start.parse(["Test"]).minimized)
+        #expect(try VBCtl.Window.parse(["Test", "--restore"]).restore)
+        #expect(try VBCtl.Window.parse(["Test", "--minimize"]).minimize)
+        #expect(ControlCommand.setWindowMinimized(vm: "Test", minimized: true).target == "Test")
+        for flags in [["--minimize", "--restore"], ["--minimize", "--size", "800x600"], ["--restore", "--fit-screen"]] {
+            #expect(throws: Error.self) { try VBCtl.Window.parse(["Test"] + flags) }
+        }
     }
 
     @Test func shutdownConfirmationIsOptInAndImpliesWaiting() throws {
@@ -240,6 +310,30 @@ struct ControlProtocolTests {
         #expect(throws: Error.self) { try VBCtl.Start.parse(["Sequoia", "--wait-for", "display", "--dfu"]) }
         #expect(throws: Error.self) { try VBCtl.Start.parse(["Sequoia", "--wait-for", "interactive", "--wait-for-guest"]) }
         #expect(throws: Error.self) { try VBCtl.Start.parse(["Sequoia", "--screenshot", "--json"]) }
+    }
+
+    @Test func windowSizesAreExclusiveAndUseHostPoints() throws {
+        let query = try VBCtl.Window.parse(["booted"])
+        #expect(query.resize == nil)
+        let custom = try VBCtl.Window.parse(["Sequoia", "--size", "1280x720"])
+        #expect(custom.resize == .size(width: 1280, height: 720))
+        for preset in WindowResize.Preset.allCases {
+            let window = try VBCtl.Window.parse(["booted", "--" + preset.rawValue])
+            let request = ControlRequest(command: .window(vm: window.machine.reference, resize: window.resize))
+            let decoded = try JSONDecoder().decode(ControlRequest.self, from: JSONEncoder().encode(request))
+            #expect(decoded.command.target == "booted")
+            guard case .window(_, let resize) = decoded.command else { Issue.record("Expected window command" as Comment); return }
+            #expect(resize == .preset(preset))
+        }
+        for args in [["--size", "0x480"], ["--size", "1280"], ["--size", "640x480", "--match-display"],
+                     ["--fit-screen", "--point-accurate"]] {
+            #expect(throws: Error.self) { try VBCtl.Window.parse(["booted"] + args) }
+        }
+
+        let dimensions = WindowDimensions(width: 960, height: 540, backingScaleFactor: 2)
+        let output = try ControlOutput.json(.window(dimensions))
+        #expect(try JSONDecoder().decode(WindowDimensions.self, from: Data(output.utf8)) == dimensions)
+        #expect(ControlOutput.text(.window(dimensions)).contains("960 × 540 points"))
     }
 
     @Test func screenWaitArgumentsReachTheApp() throws {
@@ -364,6 +458,30 @@ struct ControlProtocolTests {
         var linked = machine
         linked.baseImage = "Sequoia Clean"
         #expect(detailOf(linked).contains("Base image: Sequoia Clean"))
+    }
+
+    @Test func reservationsValidateSelectionAndUseExplicitOwnerFirst() throws {
+        for invalid in [[], ["--base", "Test", "vm"], ["vm", "--create"], ["vm", "--ttl", "0"]] {
+            #expect(throws: (any Error).self) { try VBCtl.Reserve.parse(invalid) }
+        }
+        let borrow = try VBCtl.Reserve.parse(["A", "B", "--json"])
+        #expect(borrow.candidates == ["A", "B"])
+        #expect(borrow.ttl == 3600)
+        let fresh = try VBCtl.Reserve.parse(["--base", "Clean", "--create", "--ttl", "12"])
+        #expect(fresh.base == "Clean" && fresh.create && fresh.ttl == 12)
+        let id = UUID()
+        let env = ["VBCTL_RESERVATION": id.uuidString]
+        #expect(try fresh.options.reservationID(environment: env) == id)
+        let explicit = UUID()
+        let renew = try VBCtl.Renew.parse(["--reservation", explicit.uuidString])
+        #expect(try renew.options.reservationID(environment: env) == explicit)
+        #expect(throws: ControlError.self) { try fresh.options.reservationID(environment: ["VBCTL_RESERVATION": "bad"]) }
+        #expect(throws: (any Error).self) { try VBCtl.Release.parse(["--trash", "A"]) }
+        #expect(throws: (any Error).self) { try VBCtl.Release.parse(["--keep", "--trash", id.uuidString]) }
+        let request = ControlRequest(command: .release(keep: false, trash: explicit), reservationID: id)
+        let decoded = try JSONDecoder().decode(ControlRequest.self, from: JSONEncoder().encode(request))
+        #expect(decoded.reservationID == id)
+        guard case .release(false, explicit) = decoded.command else { Issue.record("Expected release" as Comment); return }
     }
 
     @Test func outputKeepsColumnsAlignedWithoutTrailingSpaces() {

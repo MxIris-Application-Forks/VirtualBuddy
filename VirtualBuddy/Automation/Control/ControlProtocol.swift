@@ -1,4 +1,5 @@
 import Foundation
+import VirtualCore
 import VirtualWormhole
 
 /// What `vbctl` and the app say to each other over the control socket.
@@ -6,8 +7,10 @@ import VirtualWormhole
 /// Both ends are the same executable, so the types below only have to agree with themselves. The version is there
 /// for the one case where they don't: a tool from an updated app talking to a copy of the app that's still running.
 enum ControlProtocol {
-    // An older app must never silently ignore a request for clipboard isolation.
-    static let version = 7
+    static let version = 12
+
+    /// A file recorder can send ETX once after its request and still read the complete reply.
+    static let finishRecordingByte: UInt8 = 0x03
 
     /// Includes Vision's first recognition pass after launching the app.
     static let shutdownTimeout = 120
@@ -37,6 +40,7 @@ enum ControlProtocol {
 struct ControlRequest: Codable, Sendable {
     var version = ControlProtocol.version
     var command: ControlCommand
+    var reservationID: UUID?
     /// How long the app waits for what the command is waiting for, in seconds. Without one it waits until the tool goes away.
     var timeout: Double?
 }
@@ -64,8 +68,12 @@ enum ControlCommand: Codable, Sendable {
     case tunnelDecline(vm: String, request: String)
 
     case display(vm: String, change: ControlDisplayChange)
+    case window(vm: String, resize: WindowResize?)
+    case setWindowMinimized(vm: String, minimized: Bool)
     case input(vm: String, action: VMInput, observe: InputObservation? = nil, screenshot: Bool = false)
-    case capture(vm: String, request: ScreenCaptureRequest)
+    case capture(vm: String, request: ScreenCaptureRequest, showCursor: Bool = true)
+    case recordToFile(vm: String, duration: Int, fps: Int, showCursor: Bool = true)
+    case finishRecording(vm: String)
     case screenshot(vm: String, fingerprintOnly: Bool = false)
     case waitForScreen(vm: String, condition: AutomationRequest.ScreenCondition, screenshot: Bool)
 
@@ -85,6 +93,26 @@ enum ControlCommand: Codable, Sendable {
     case baseCreate(vm: String, name: String?)
     case create(name: String, base: String, start: Bool)
     case reset(vm: String)
+
+    case reserve(candidates: [String], base: String?, create: Bool, ttl: Int, requestID: UUID)
+    case renew
+    case release(keep: Bool, trash: UUID?)
+
+    var target: String? {
+        switch self {
+        case .status(let vm): vm
+        case .open(let vm), .start(let vm, _), .stop(let vm, _, _, _), .pause(let vm), .resume(let vm), .save(let vm),
+             .guestStatus(let vm, _), .guestInfo(let vm), .guestAppearance(let vm, _),
+             .tunnelList(let vm), .tunnelAdd(let vm, _, _, _), .tunnelSetEnabled(let vm, _, _),
+             .tunnelRemove(let vm, _), .tunnelDecline(let vm, _), .display(let vm, _), .window(let vm, _), .setWindowMinimized(let vm, _),
+             .input(let vm, _, _, _), .capture(let vm, _, _), .screenshot(let vm, _), .waitForScreen(let vm, _, _),
+             .recordToFile(let vm, _, _, _), .finishRecording(let vm),
+             .shareList(let vm), .shareAdd(let vm, _, _), .shareRemove(let vm, _), .networkStatus(let vm),
+             .networkSnapshot(let vm, _), .networkReconnect(let vm), .networkBridge(let vm, _),
+             .usbList(let vm), .usbSetAttached(let vm, _, _), .baseCreate(let vm, _), .reset(let vm): vm
+        case .list, .library, .baseList, .create, .reserve, .renew, .release: nil
+        }
+    }
 }
 
 struct ControlStartOptions: Codable, Sendable {
@@ -93,6 +121,7 @@ struct ControlStartOptions: Codable, Sendable {
     var installDevice = false
     var discardSavedState = false
     var noClipboard = false
+    var minimized = false
     var waitForGuest = false
     var waitFor: AutomationRequest.StartupWait = .running
     var screenshot = false
@@ -104,15 +133,6 @@ enum ControlAppearanceChange: String, Codable, Sendable, CaseIterable {
     case dark, light, toggle
     /// Follows the host's appearance.
     case auto
-}
-
-struct ControlDisplayChange: Codable, Sendable {
-    var width: Int?
-    var height: Int?
-    var pixelsPerInch: Int?
-    var automaticallyResizes: Bool?
-
-    var isEmpty: Bool { width == nil && height == nil && pixelsPerInch == nil && automaticallyResizes == nil }
 }
 
 enum ControlReply: Codable, Sendable {
@@ -139,6 +159,8 @@ struct ControlError: LocalizedError, Codable, Sendable, Equatable {
         case timedOut
         case reviewRequired
         case restrictedByOrganization
+        case busy
+        case reservationLost
     }
 
     var code: Code
@@ -160,13 +182,17 @@ struct ControlError: LocalizedError, Codable, Sendable, Equatable {
         case .guestUnavailable, .unsupported: 6
         case .timedOut: 7
         case .reviewRequired, .restrictedByOrganization: 8
+        case .busy: 9
+        case .reservationLost: 10
         }
     }
 }
 
 enum ControlPayload: Codable, Sendable {
     case screen(ControlScreen)
+    case recording(ControlRecording)
     case message(String)
+    case reservation(VMReservation)
     case machines([ControlMachine])
     case machine(ControlMachineDetail)
     case app(ControlAppStatus)
@@ -176,12 +202,35 @@ enum ControlPayload: Codable, Sendable {
     case tunnels(ControlTunnels)
     case tunnelChange(ControlTunnelChange)
     case display(ControlDisplay)
+    case window(WindowDimensions)
     case shares([ControlShare])
     case network(ControlNetwork)
     case networkSnapshot(ControlNetworkSnapshot)
     case usb([ControlUSBDevice])
     case baseImages([ControlBaseImage])
     case baseImage(ControlBaseImage)
+}
+
+/// Only the CLI receives a file transfer. Neither the app's scratch path nor
+/// the caller's destination is part of the protocol.
+struct ControlRecording: Codable, Sendable {
+    static let durationRange = 1...1800
+    static let frameRate = 1...60
+    static let defaultFPS = 30
+    static let byteLimit = 1024 * 1024 * 1024
+    static let chunkSize = 256 * 1024
+
+    let width: Int
+    let height: Int
+    let startedAt: Date
+    let duration: Double
+    let fps: Int
+    let byteCount: Int
+    var contents: FileHandle?
+
+    enum CodingKeys: CodingKey {
+        case width, height, startedAt, duration, fps, byteCount
+    }
 }
 
 struct ControlScreen: Codable, Sendable {
@@ -210,11 +259,15 @@ struct ControlMachine: Codable, Sendable {
     var osVersion: String?
     /// The base image that the virtual machine was created from, for the ones that were.
     var baseImage: String?
+    var baseUUID: UUID?
+    var reserved = false
+    var reservationExpiresAt: Date?
     var clipboardSharingEnabled: Bool
 }
 
 struct ControlMachineDetail: Codable, Sendable {
     var machine: ControlMachine
+    var recordingToFile: Bool?
     var guestInfo: ControlGuestInfo?
     var appearance: ControlAppearance?
     var display: ControlDisplay?
@@ -280,13 +333,6 @@ struct ControlTunnelChange: Codable, Sendable {
     /// `added`, `awaiting-review`, `enabled`, `disabled`, `removed` or `declined`.
     var outcome: String
     var tunnel: ControlTunnel
-}
-
-struct ControlDisplay: Codable, Sendable {
-    var width: Int
-    var height: Int
-    var pixelsPerInch: Int
-    var automaticallyResizes: Bool
 }
 
 struct ControlShare: Codable, Sendable {

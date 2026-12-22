@@ -16,7 +16,9 @@ enum ControlOutput {
     static func json(_ payload: ControlPayload) throws -> String {
         let encoder = jsonEncoder()
         let data: Data = switch payload {
+        case .reservation(let value): try encoder.encode(value)
         case .screen(let screen): try encoder.encode(screen)
+        case .recording(let movie): try encoder.encode(movie)
         case .message(let message): try encoder.encode(["message": message])
         case .machines(let value): try encoder.encode(value)
         case .machine(let value): try encoder.encode(value)
@@ -27,6 +29,7 @@ enum ControlOutput {
         case .tunnels(let value): try encoder.encode(value)
         case .tunnelChange(let value): try encoder.encode(value)
         case .display(let value): try encoder.encode(value)
+        case .window(let value): try encoder.encode(value)
         case .shares(let value): try encoder.encode(value)
         case .network(let value): try encoder.encode(value)
         case .networkSnapshot(let value): try encoder.encode(value)
@@ -48,7 +51,7 @@ enum ControlOutput {
     /// Whether the payload only confirms that something was done, which `--quiet` leaves out.
     static func isConfirmation(_ payload: ControlPayload) -> Bool {
         switch payload {
-        case .message, .tunnelChange: true
+        case .message, .tunnelChange, .recording: true
         default: false
         }
     }
@@ -57,12 +60,18 @@ enum ControlOutput {
         switch payload {
         case .screen(let screen):
             return screen.fingerprint?.uuidString ?? ""
+        case .recording(let movie):
+            return "Recorded \(movie.duration.formatted()) seconds at \(movie.fps) fps (\(movie.byteCount) bytes)."
+        case .reservation(let value):
+            return fields([("Name", value.name), ("VM UUID", value.vmUUID.uuidString),
+                           ("Reservation ID", value.reservationID.uuidString), ("Expires", value.expiresAt.ISO8601Format()),
+                           ("On release", value.created ? "Move to Trash" : "Keep")])
         case .message(let message):
             return message
         case .machines(let machines):
             guard !machines.isEmpty else { return "No virtual machines." }
             return table(["NAME", "STATE", "GUEST APP", "SYSTEM"], machines.map {
-                [$0.name, $0.state, $0.guest ?? "-", systemDescription($0)]
+                [$0.name, $0.reserved ? "\($0.state) (reserved)" : $0.state, $0.guest ?? "-", systemDescription($0)]
             })
         case .machine(let detail):
             return text(detail)
@@ -73,7 +82,7 @@ enum ControlOutput {
                 ("Virtual machines", "\(status.machineCount)")
             ])
             if !status.active.isEmpty {
-                lines += "\n\n" + table(["RUNNING", "STATE", "GUEST APP"], status.active.map { [$0.name, $0.state, $0.guest ?? "-"] })
+                lines += "\n\n" + table(["RUNNING", "STATE", "GUEST APP"], status.active.map { [$0.name, $0.reserved ? "\($0.state) (reserved)" : $0.state, $0.guest ?? "-"] })
             }
             return lines
         case .guest(let guest):
@@ -98,6 +107,8 @@ enum ControlOutput {
             }
         case .display(let display):
             return text(display)
+        case .window(let window):
+            return "\(window.width.formatted()) × \(window.height.formatted()) points (\(window.backingScaleFactor.formatted())×)" + (window.minimized ? " (minimized)" : "")
         case .shares(let shares):
             guard !shares.isEmpty else { return "No shared folders." }
             return table(["PATH", "NAME IN GUEST", "ACCESS", "STATE"], shares.map {
@@ -179,6 +190,8 @@ enum ControlOutput {
             ("UUID", machine.uuid.uuidString),
             ("Path", machine.path)
         ]
+        if detail.recordingToFile == true { rows.append(("Recording", "in progress")) }
+        if let expiry = machine.reservationExpiresAt { rows.append(("Reserved until", expiry.ISO8601Format())) }
         if let baseImage = machine.baseImage { rows.append(("Base image", baseImage)) }
         if let display = detail.display { rows.append(("Display", text(display))) }
         if let appearance = detail.appearance { rows.append(("Appearance", text(.appearance(appearance)))) }

@@ -7,10 +7,11 @@ import Virtualization
 
 public final class VirtualMachineSessionUI: ObservableObject {
 
-    public enum WindowSize: Int {
+    public enum WindowSize: Equatable, Sendable {
         case pointAccurate
         case pixelAccurate
         case fitScreen
+        case custom(CGSize)
     }
 
     @Published public var lockProportions = false
@@ -35,6 +36,38 @@ public final class VirtualMachineSessionUI: ObservableObject {
 
     /// The session can outlive its display, for example when the VM stops.
     @MainActor weak var machineView: VirtualBuddyVMView?
+
+    @MainActor
+    public func setWindowMinimized(_ minimized: Bool) async throws -> Bool {
+        guard let window = hostWindow, window.attachedSheet == nil,
+              !window.styleMask.contains(.fullScreen), window.styleMask.contains(.miniaturizable),
+              window.isVisible || window.isMiniaturized else { return false }
+        if minimized != window.isMiniaturized {
+            if minimized { window.miniaturize(nil) }
+            else { window.deminiaturize(nil) }
+        }
+        // AppKit may return as soon as the Dock animation starts.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while window.isMiniaturized != minimized || (!minimized && !window.isVisible) {
+            guard hostWindow === window, ContinuousClock.now < deadline else { return false }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return hostWindow === window
+    }
+
+    /// Use the session's configured resolution even when the guest is following the window.
+    @MainActor
+    public func windowDimensions(resizingTo size: WindowSize?) -> (size: CGSize, backingScaleFactor: CGFloat, minimized: Bool)? {
+        guard let window = hostWindow as? VBRestorableWindow else { return nil }
+        if let size {
+            guard window.isVisible, !window.isMiniaturized, !window.styleMask.contains(.fullScreen),
+                  window.attachedSheet == nil, window.screen != nil,
+                  let display = controller.liveConfiguration.hardware.displayDevices.first else { return nil }
+            window.resize(to: size, for: display)
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        return (window.contentRect(forFrameRect: window.frame).size, window.backingScaleFactor, window.isMiniaturized)
+    }
 
     /// Release synthetic buttons and modifiers before the view starts filtering events.
     @MainActor
@@ -307,6 +340,7 @@ public struct VirtualMachineWindowCommands: View {
 }
 
 public struct VirtualMachineGuestCommands: View {
+    @EnvironmentObject private var library: VMLibraryController
     @EnvironmentObject private var manager: VirtualMachineSessionUIManager
 
     @State private var focusedSessionReference: WeakReference<VirtualMachineSessionUI>?
@@ -317,8 +351,12 @@ public struct VirtualMachineGuestCommands: View {
     public var body: some View {
         Group {
             if let session = focusedSession {
-                VirtualMachineGuestActions(session: session)
-                    .id(ObjectIdentifier(session.controller))
+                if library.reservations.isReserved(session.virtualMachine) {
+                    TakeOverVMButton(vm: session.virtualMachine)
+                } else {
+                    VirtualMachineGuestActions(session: session)
+                        .id(ObjectIdentifier(session.controller))
+                }
             } else {
                 /// Dummy item for when session is not available.
                 Button {

@@ -17,13 +17,14 @@ struct VBCtl: AsyncParsableCommand {
         you can use 'booted' instead, as in `vbctl status booted`.
 
         Exit codes: 1 failure, 3 command-line access unavailable, 4 not found or ambiguous, 5 wrong state, \
-        6 guest app unavailable or feature unsupported, 7 timed out, 8 needs review or restricted by your organization.
+        6 guest app unavailable or feature unsupported, 7 timed out, 8 needs review or restricted by your organization, \
+        9 busy, 10 reservation lost.
         """,
         subcommands: [
             MCP.self, List.self, Status.self, Library.self,
             Open.self, Start.self, Stop.self, Pause.self, Resume.self, Save.self,
-            Guest.self, Tunnel.self, Display.self, Input.self, Screenshot.self, WaitForScreen.self, ObserveScreen.self, RecordScreen.self, Share.self, Network.self, USB.self,
-            Base.self, Create.self, Reset.self,
+            Guest.self, Tunnel.self, Display.self, Window.self, Input.self, Screenshot.self, WaitForScreen.self, ObserveScreen.self, RecordScreen.self, Share.self, Network.self, USB.self,
+            Base.self, Create.self, Reset.self, Reserve.self, Renew.self, Release.self,
         ]
     )
 }
@@ -43,6 +44,17 @@ struct ControlOptions: ParsableArguments {
     @Flag(name: .long, help: "Fail instead of opening VirtualBuddy when it isn't running.")
     var noLaunch = false
 
+    @Option(help: ArgumentHelp("Reservation ID. Overrides VBCTL_RESERVATION.", valueName: "id"))
+    var reservation: String?
+
+    func reservationID(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> UUID? {
+        guard let value = reservation ?? environment["VBCTL_RESERVATION"] else { return nil }
+        guard let id = UUID(uuidString: value) else {
+            throw ControlError(.reservationLost, "Pass a valid reservation ID with --reservation or VBCTL_RESERVATION.")
+        }
+        return id
+    }
+
     func validate() throws {
         do { try ControlProtocol.validateTimeout(timeout) }
         catch { throw ValidationError(error.localizedDescription) }
@@ -50,11 +62,15 @@ struct ControlOptions: ParsableArguments {
 
     /// Sends the command to the app and prints what it answers. Failures end the tool with the exit code that stands for them.
     @MainActor
-    func run(_ command: ControlCommand) async throws {
+    func run(_ command: ControlCommand, recordingURL: URL? = nil) async throws {
         do {
+            if let recordingURL, FileManager.default.fileExists(atPath: recordingURL.path) {
+                throw ControlError(.failure, "A file already exists at “\(recordingURL.path)”. Choose a new filename.")
+            }
             let payload = try await ControlClient.perform(
-                ControlRequest(command: command, timeout: timeout),
+                ControlRequest(command: command, reservationID: try reservationID(), timeout: timeout),
                 launchingApp: !noLaunch,
+                recordingURL: recordingURL,
                 onEvent: { if !quiet && !json { Self.printError($0) } }
             )
 
@@ -110,6 +126,16 @@ extension TunnelSide: ExpressibleByArgument {
 }
 
 extension ControlAppearanceChange: ExpressibleByArgument { }
+
+extension WindowResize.Preset: EnumerableFlag {
+    static func help(for value: Self) -> ArgumentHelp? {
+        switch value {
+        case .matchDisplay: "Match the configured display resolution in backing pixels (Pixel Accurate)."
+        case .pointAccurate: "Use one host point per configured display pixel."
+        case .fitScreen: "Fit the configured display's proportions to the available screen."
+        }
+    }
+}
 
 enum OnOff: String, ExpressibleByArgument, CaseIterable {
     case on, off
@@ -197,6 +223,9 @@ extension VBCtl {
         @Flag(name: .long, help: "Keep the macOS guest’s clipboard separate for this run, including restores. Requires a new start if the VM is already sharing.")
         var noClipboard = false
 
+        @Flag(help: "Start with the VM window in the Dock. Minimized screen capture requires macOS 27 or later.")
+        var minimized = false
+
         @Flag(name: .long, help: "Wait until the VirtualBuddyGuest app in the virtual machine has connected.")
         var waitForGuest = false
 
@@ -223,6 +252,7 @@ extension VBCtl {
                 installDevice: installDevice,
                 discardSavedState: discardSavedState,
                 noClipboard: noClipboard,
+                minimized: minimized,
                 waitForGuest: waitForGuest,
                 waitFor: waitFor,
                 screenshot: screen.screenshot
@@ -492,6 +522,45 @@ extension VBCtl {
                 automaticallyResizes: autoResize.map { $0 == .on }
             )
             try await options.run(.display(vm: machine.reference, change: change))
+        }
+    }
+
+    struct Window: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Show or resize an open virtual machine window.",
+            discussion: """
+            Sizes are in host points, excluding the toolbar. The result reflects window and screen limits.
+            Resizing leaves display settings unchanged. If automatic resizing is on, the guest follows the window.
+            """
+        )
+
+        @OptionGroup var machine: MachineArgument
+
+        @Option(help: ArgumentHelp("The content size in points, such as 1280x720.", valueName: "widthxheight"))
+        var size: DisplaySize?
+
+        @Flag var preset: WindowResize.Preset?
+        @Flag(help: "Minimize the VM window to the Dock.") var minimize = false
+        @Flag(help: "Restore the VM window from the Dock.") var restore = false
+        @OptionGroup var options: ControlOptions
+
+        func validate() throws {
+            if [size != nil, preset != nil, minimize, restore].filter({ $0 }).count > 1 {
+                throw ValidationError("Choose one window size, sizing preset, --minimize or --restore.")
+            }
+        }
+
+        var resize: WindowResize? {
+            if let size { return .size(width: size.width, height: size.height) }
+            return preset.map(WindowResize.preset)
+        }
+
+        func run() async throws {
+            if minimize || restore {
+                try await options.run(.setWindowMinimized(vm: machine.reference, minimized: minimize))
+            } else {
+                try await options.run(.window(vm: machine.reference, resize: resize))
+            }
         }
     }
 

@@ -174,7 +174,14 @@ public final class VMController: ObservableObject {
     public typealias State = VMState
 
     @Published
-    public private(set) var state = State.idle
+    public private(set) var state = State.idle {
+        didSet {
+            if !state.isActive { executionLock = nil }
+        }
+    }
+
+    /// A second app sharing the library must see a live guest between commands.
+    private var executionLock: ReservationLock?
 
     /// Called from ``start()`` when the VM's MAC address collides with a currently-running VM.
     public var macAddressConflictHandler: (@MainActor ([MACAddressConflict]) async -> MACAddressConflictResolution)?
@@ -186,10 +193,9 @@ public final class VMController: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
-    private let guestAppDiskImage: GuestAdditionsDiskImage
-
     /// Serializes everything that changes the virtual machine's lifecycle.
     private let lease = VMOperationLease()
+    var hasPendingOperation: Bool { lease.isBusy || inFlightSave != nil || isRestoreCompletionPending }
 
     /// Repeated requests to save join the one that's already running.
     @Published private var inFlightSave: Task<Void, Error>?
@@ -202,7 +208,6 @@ public final class VMController: ObservableObject {
         self.name = vm.name
         self.virtualMachineModel = vm
         self.library = library
-        self.guestAppDiskImage = GuestAdditionsDiskImage.image(for: vm.configuration.guestAppDiskImageSource)
 
         virtualMachineModel.reloadMetadata()
         if virtualMachineModel.metadata.installImageURL != nil && !virtualMachineModel.metadata.installFinished {
@@ -220,6 +225,7 @@ public final class VMController: ObservableObject {
             .dropFirst()
             .debounce(for: .milliseconds(50), scheduler: DispatchQueue.main)
             .sink { updatedModel in
+                guard FileManager.default.fileExists(atPath: updatedModel.bundleURL.path) else { return }
                 do {
                     try updatedModel.saveMetadata()
                 } catch {
@@ -269,6 +275,10 @@ public final class VMController: ObservableObject {
 
         guestAppearanceObservation = newInstance.$guestAppearance
             .sink { [weak self] in self?.guestAppearance = $0 }
+
+        guestAppIssueObservation = newInstance.$guestAppIssue
+            .removeDuplicates()
+            .sink { [weak self] in self?.guestAppIssue = $0 }
         
         return newInstance
     }
@@ -277,6 +287,7 @@ public final class VMController: ObservableObject {
 
     private var guestConnectionObservation: AnyCancellable?
     private var guestAppearanceObservation: AnyCancellable?
+    private var guestAppIssueObservation: AnyCancellable?
 
     @Published public private(set) var guestAppearance: GuestAppearanceState?
 
@@ -295,6 +306,13 @@ public final class VMController: ObservableObject {
     /// Whether the guest app running in the virtual machine is currently connected to VirtualBuddy.
     @Published
     public private(set) var isGuestAppConnected = false
+
+    /// What the user has to do something about for the guest app in the running virtual machine to work or be up to date, if anything.
+    ///
+    /// A guest app that's outdated is only reported when it can't update itself over its connection to the host,
+    /// which is what's expected from guest apps that predate that. Guest apps from then on are updated without anything being asked of the user.
+    @Published
+    public private(set) var guestAppIssue: GuestAppIssue?
 
     public var clipboardSharingEnabled: Bool {
         if state.isActive, let instance { return instance.effectiveModel.clipboardSharingEnabled }
@@ -412,12 +430,18 @@ public final class VMController: ObservableObject {
     public func start(discardingSavedSession: Bool = false, unattended: Bool = false, isolateClipboard: Bool = false) async throws {
         await lease.acquire()
         defer { lease.release() }
+        try library.reservations.requireAccess(to: virtualMachineModel)
 
         /// Requests that arrive while another one is starting the virtual machine have nothing left to do.
         guard state.canStart else { return }
 
         /// The bundle can't change while it's being copied.
         await library.waitForDuplication(of: virtualMachineModel.id)
+        let admission = try ReservationLock(virtualMachineModel.bundleURL, exclusive: false)
+        defer { withExtendedLifetime(admission) {} }
+        try library.reservations.requireAccess(to: virtualMachineModel)
+        let running = try ReservationLock(virtualMachineModel.metadataDirectoryURL, exclusive: false)
+        defer { if state.isActive { executionLock = running } }
 
         /// A virtual machine that was saved but couldn't be stopped is still around. Only the recovery options can resolve that.
         if case .recoveryRequired(let issue) = state, issue.isStopFailure {
@@ -462,7 +486,7 @@ public final class VMController: ObservableObject {
 
         state = .starting(nil)
 
-        await waitForGuestDiskImageReadyIfNeeded(presentingErrors: !unattended)
+        let guestImage = await waitForGuestDiskImageReadyIfNeeded(presentingErrors: !unattended)
 
         if virtualMachineModel.hasPendingDiskImageResizes {
             state = .resizingDisk("Checking disk images...")
@@ -490,6 +514,7 @@ public final class VMController: ObservableObject {
 
         do {
             let newInstance = try createInstance(isolateClipboard: isolateClipboard)
+            newInstance.guestAppDiskImage = guestImage
             self.instance = newInstance
 
             try await newInstance.startVM()
@@ -672,12 +697,14 @@ public final class VMController: ObservableObject {
     /// This is used to wait for the guest disk image to be ready before starting a virtual machine, which may occur
     /// if the user launches VirtualBuddy then quickly attempts to start up a machine right after installing an app update.
     ///
-    /// It will also alert the user in case guest disk image generation has failed so that they know there's something wrong/
-    private func waitForGuestDiskImageReadyIfNeeded(presentingErrors: Bool) async {
+    /// Returns the same installation used for the alert so a failed image can't be picked up by a separate lookup.
+    private func waitForGuestDiskImageReadyIfNeeded(presentingErrors: Bool) async -> GuestAdditionsDiskImage? {
         guard !VirtualBuddyManagedPreferences.guestAppDisabled,
            virtualMachineModel.configuration.guestAdditionsEnabled,
            virtualMachineModel.guestAppSupport != .unsupported
-        else { return }
+        else { return nil }
+
+        let guestAppDiskImage = GuestAdditionsDiskImage.image(for: virtualMachineModel.configuration.guestAppDiskImageSource)
 
         /// Lets the user know why startup is taking longer in case it ends up having to wait for the image.
         let progressObservation = guestAppDiskImage.$state
@@ -704,49 +731,44 @@ public final class VMController: ObservableObject {
         if case .installFailed(let error) = guestDiskState, presentingErrors {
             runGuestDiskImageErrorAlert(error: error)
         }
+        return guestAppDiskImage
     }
+
+    /// Interrupt the user only once per launch, even if more than one VM encounters a failure.
+    /// After that, it's reported by the guest app status of each virtual machine that's affected.
+    private static var hasPresentedGuestDiskImageErrorAlert = false
 
     private func runGuestDiskImageErrorAlert(error: Error) {
         logger.debug(#function)
 
-        let alertSuppressionKey = "VBGuestDiskImageAlertSuppressed"
-
-        guard !UserDefaults.standard.bool(forKey: alertSuppressionKey) else {
-            logger.debug("Guest disk image error alert suppressed, ignoring error.")
+        guard !Self.hasPresentedGuestDiskImageErrorAlert else {
+            logger.debug("Guest disk image error alert has already been presented, ignoring error.")
             return
         }
+
+        Self.hasPresentedGuestDiskImageErrorAlert = true
 
         let alert = NSAlert()
         alert.messageText = "Guest App Image Error"
         alert.informativeText =
         """
-        An error occurred when VirtualBuddy attempted to generate the disk image for the guest app. Restarting the app might fix it.
-        
-        The virtual machine will boot normally, but the guest app disk image will not be mounted.
-        
-        If the virtual machine already has the guest app installed, it will not be updated to the latest version.
-        
-        \(error)
+        VirtualBuddy couldn’t prepare the disk image that has the VirtualBuddyGuest app. Relaunching VirtualBuddy might fix it.
+
+        The virtual machine will start normally, but without the “Guest” disk, so VirtualBuddyGuest can’t be installed from it.
+
+        \(GuestAdditionsDiskImage.failureReason(error))
         """
 
         alert.addButton(withTitle: "Continue")
-        alert.showsSuppressionButton = true
 
         alert.runModal()
-
-        if let suppressionButton = alert.suppressionButton,
-           suppressionButton.state == .on
-        {
-            logger.info("Guest disk image error alert will be suppressed in the future.")
-
-            UserDefaults.standard.set(true, forKey: alertSuppressionKey)
-        }
     }
 
     // MARK: Pausing, Stopping
 
     public func pause() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             guard state.canPause else { return }
 
             do {
@@ -768,6 +790,7 @@ public final class VMController: ObservableObject {
     /// Resumes a paused virtual machine. Starting a virtual machine that has a saved session is done by ``start(discardingSavedSession:)``.
     public func resume() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             guard state.canResume else { return }
 
             do {
@@ -793,6 +816,7 @@ public final class VMController: ObservableObject {
     /// The optional validation runs under the lifecycle lease immediately before the request.
     public func stop(validating validate: () throws -> Void = {}) async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             try validate()
             guard state.isRunning else { return }
 
@@ -839,6 +863,7 @@ public final class VMController: ObservableObject {
     /// Terminates the virtual machine immediately. The guest doesn't get a chance to shut down, which can lose data.
     public func forceStop() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             guard instance != nil else { return }
 
             do {
@@ -872,7 +897,8 @@ public final class VMController: ObservableObject {
 
     /// A stopped saved session must be resumed before its live resources can be edited.
     public var canEditLiveConfiguration: Bool {
-        guard !lease.isBusy, inFlightSave == nil, !isRestoreCompletionPending,
+        guard (try? library.reservations.requireAccess(to: virtualMachineModel)) != nil,
+              !hasPendingOperation,
               state.isRunning || state.isPaused,
               let vm = try? instance?.virtualMachine else { return false }
         return vm.state == .running || vm.state == .paused
@@ -986,6 +1012,7 @@ public final class VMController: ObservableObject {
     /// Replaces the running virtual machine's network attachments and starts automatic retries for
     /// any host interfaces that are not available yet.
     public func reconnectNetwork() throws {
+        try library.reservations.requireAccess(to: virtualMachineModel)
         try ensureInstance().reconnectNetwork()
     }
 
@@ -1006,6 +1033,7 @@ public final class VMController: ObservableObject {
     }
 
     public func changeBridgeInterface(to interfaceIdentifier: String) throws {
+        try library.reservations.requireAccess(to: virtualMachineModel)
         let instance = try ensureInstance()
         objectWillChange.send()
         try instance.changeBridgeInterface(to: interfaceIdentifier)
@@ -1039,6 +1067,7 @@ public final class VMController: ObservableObject {
     }
 
     private func performSaveAndStop() async throws {
+        try library.reservations.requireAccess(to: virtualMachineModel)
         guard state.isRunning || state.isPaused else {
             /// A repeated request after the session was saved has nothing left to do.
             if state.isSavedSessionPresentation { return }
@@ -1132,6 +1161,7 @@ public final class VMController: ObservableObject {
     /// Tries again to stop a virtual machine whose session was saved but which couldn't be stopped.
     public func retryStopAfterSave() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             guard case .recoveryRequired(.stopFailedAfterSave) = state else { return }
 
             let instance = try ensureInstance()
@@ -1149,6 +1179,7 @@ public final class VMController: ObservableObject {
     /// is lost, along with any unsaved work in it.
     public func discardSavedSession() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             await library.waitForDuplication(of: virtualMachineModel.id)
 
             try await discardSavedSessionLocked()
@@ -1175,6 +1206,7 @@ public final class VMController: ObservableObject {
     /// Makes a session that was interrupted after resuming restorable again. Anything that happened since is lost when it's restored.
     public func reinstateInterruptedSavedSession() async throws {
         try await lease.perform {
+            try library.reservations.requireAccess(to: virtualMachineModel)
             await library.waitForDuplication(of: virtualMachineModel.id)
 
             let storage = self.storage

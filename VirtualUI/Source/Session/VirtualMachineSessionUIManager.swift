@@ -38,6 +38,15 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
 
     public func session(for vm: VBVirtualMachine) -> VirtualMachineSessionUI? { sessions[vm.id] }
 
+    public func closeStoppedSession(for vm: VBVirtualMachine) async throws {
+        guard let session = session(for: vm) else { return }
+        guard !session.needsStoppingBeforeClose, let window = session.hostWindow as? HostingWindow else {
+            throw VMReservationError.busy
+        }
+        await window.closeAndWait()
+        guard sessions[vm.id] == nil else { throw VMReservationError.busy }
+    }
+
     public func sessionForDebugging(_ id: UUID, library: VMLibraryController) async throws -> VirtualMachineSessionUI {
         let matches = library.virtualMachines.filter { $0.uuid == id }
         guard matches.count == 1, let vm = matches.first else {
@@ -45,6 +54,7 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
 
             throw Failure(IdentifierConflictText(vm: first, others: Array(matches.dropFirst()), library: library).ambiguityError)
         }
+        try library.reservations.requireAccess(to: vm)
         guard !vm.needsInstall, vm.configuration.systemType == .mac, vm.configuration.guestAdditionsEnabled, vm.guestAppSupport == .full else {
             throw Failure("Xcode debugging requires a macOS virtual machine with full VirtualBuddyGuest support.")
         }
@@ -58,7 +68,8 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
 
     func sessionIfAvailable(withID id: VBVirtualMachine.ID) -> VirtualMachineSessionUI? { sessions[id] }
 
-    public func launch(_ vm: VBVirtualMachine, library: VMLibraryController, options: VMSessionOptions?) {
+    public func launch(_ vm: VBVirtualMachine, library: VMLibraryController, options: VMSessionOptions?, initiallyMinimized: Bool = false) {
+        guard (try? library.reservations.requireAccess(to: vm)) != nil else { return }
         guard !vm.needsInstall else {
             recoverInstallation(for: vm, library: library)
             return
@@ -66,9 +77,9 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
 
         if let existingSession = session(for: vm) {
             existingSession.update(with: options)
-            existingSession.bringToFront()
+            if !initiallyMinimized { existingSession.bringToFront() }
         } else {
-            launchNewSession(for: vm, library: library, options: options)
+            launchNewSession(for: vm, library: library, options: options, initiallyMinimized: initiallyMinimized)
         }
     }
 
@@ -98,7 +109,7 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
         }
     }
 
-    private func launchNewSession(for vm: VBVirtualMachine, library: VMLibraryController, options: VMSessionOptions?) {
+    private func launchNewSession(for vm: VBVirtualMachine, library: VMLibraryController, options: VMSessionOptions?, initiallyMinimized: Bool) {
         let vmID = vm.id
 
         let session = createSession(for: vm, library: library, options: options)
@@ -108,7 +119,7 @@ public final class VirtualMachineSessionUIManager: ObservableObject {
             return await self.presentMACAddressConflictAlert(conflicts: conflicts)
         }
 
-        openWindow(id: vmID) {
+        openWindow(id: vmID, initiallyMinimized: initiallyMinimized) {
             VirtualMachineSessionView()
                 .environmentObject(session)
                 .environmentObject(session.controller)

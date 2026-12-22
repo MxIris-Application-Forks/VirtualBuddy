@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import VirtualBuddy
 @testable import VirtualCore
+@testable import VirtualUI
 
 private extension VMInteractionService {
     var cli: ControlRequestHandler { ControlRequestHandler(interaction: self) }
@@ -34,7 +35,7 @@ struct MCPAutomationTests {
         if duplicate { try FileManager.default.copyItem(at: first.bundleURL, to: root.appendingPathComponent("Copy.vbvm")) }
         let settings = VBSettingsContainer(with: try #require(UserDefaults(suiteName: suite)))
         settings.settings.libraryURL = root
-        let library = VMLibraryController(settingsContainer: settings)
+        let library = VMLibraryController(settingsContainer: settings, reservationRoot: root)
         let security = SecuritySettingsSession(storage: .inMemory()) { _ in }
         try await security.unlock()
         if allowAnyAgent { try security.setAllowsAnyMCPAgent(true) }
@@ -43,6 +44,104 @@ struct MCPAutomationTests {
         let service = VMInteractionService(automation: automation, security: security)
         let server = MCPControlServer(interaction: service, enabled: { true })
         try await body(server, service, first, second)
+    }
+
+    @Test func replyDeliveryStillOccupiesTheVM() async throws {
+        try await withLibrary { _, service, first, _ in
+            var vm = first
+            vm.metadata.installFinished = true
+            try Data("model".utf8).write(to: vm.hardwareModelURL)
+            try vm.saveMetadata()
+            service.automation.library.reload(animated: false)
+            let cli = service.cli
+            let reserve = ControlRequest(command: .reserve(candidates: [vm.name], base: nil, create: false, ttl: 30, requestID: UUID()))
+            try await cli.handle(.init(command: .status(vm: vm.name)), reply: { _ in
+                do {
+                    try await cli.handle(reserve, report: { _ in })
+                    Issue.record("Reservation succeeded during reply delivery" as Comment)
+                } catch let error as ControlError {
+                    #expect(error.code == .busy)
+                }
+            }, report: { _ in })
+            guard case .reservation(let receipt) = try await cli.handle(reserve, report: { _ in }) else {
+                Issue.record("Missing reservation" as Comment)
+                return
+            }
+            try await service.reservations.release(receipt.reservationID, keep: true, trash: nil)
+        }
+    }
+
+    @Test func reservationsExcludeOtherInterfacesAndResolveTheOwnersExactUUID() async throws {
+        try await withLibrary { server, service, first, other in
+            var vm = first
+            vm.metadata.installFinished = true
+            try Data("model".utf8).write(to: vm.hardwareModelURL)
+            try vm.saveMetadata()
+            service.automation.library.reload(animated: false)
+            let cli = service.cli
+            let request = ControlRequest(command: .reserve(candidates: [vm.name], base: nil, create: false, ttl: 3600, requestID: UUID()))
+            guard case .reservation(let claim) = try await cli.handle(request, report: { _ in }) else {
+                Issue.record("Missing reservation" as Comment); return
+            }
+            let id = claim.reservationID
+            #expect(claim.vmUUID == vm.uuid && !claim.created)
+            for target in [nil, vm.uuid] {
+                let (reply, _) = try await server.handle(.init(vm: target, action: .list))
+                guard case .machines(let list) = reply else { Issue.record("Expected list" as Comment); return }
+                #expect(list.isEmpty)
+            }
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .status)))
+            let status = try await cli.handle(.init(command: .status(vm: vm.name)), report: { _ in })
+            #expect(!(try ControlOutput.json(status)).contains(id.uuidString))
+            #expect(!(try ControlOutput.json(status)).contains("recordingToFile"))
+            let owned = try await cli.handle(.init(command: .status(vm: vm.uuid.uuidString), reservationID: id), report: { _ in })
+            guard case .machine(let detail) = owned else { Issue.record("Expected machine" as Comment); return }
+            #expect(detail.machine.uuid == vm.uuid && detail.machine.reserved)
+            #expect(detail.recordingToFile == false)
+            for reference in [vm.name, vm.bundleURL.path] {
+                do {
+                    _ = try await cli.handle(.init(command: .guestInfo(vm: reference)), report: { _ in })
+                    Issue.record("Competing access succeeded" as Comment)
+                } catch let error as ControlError { #expect(error.code == .busy) }
+            }
+            #expect(throws: VMReservationError.self) { try service.target(other.bundleURL.path, reservation: id) }
+            #expect(!service.permits(.init(command: .stop(vm: vm.name, force: false, wait: true, confirm: true), reservationID: id)))
+            _ = try await cli.handle(.init(command: .release(keep: false, trash: nil), reservationID: id), report: { _ in })
+            #expect(try await !self.denied(server, .init(vm: vm.uuid, action: .status)))
+            #expect(throws: VMReservationError.self) { try service.target(vm.name, reservation: id) }
+        }
+    }
+
+    @Test func unreadableReservationJournalHidesGuestDetailsAcrossInterfaces() async throws {
+        try await withLibrary { server, service, first, _ in
+            var vm = first
+            try vm.recordGuestSystemInformation(.init(osVersion: "27.3"))
+            service.automation.library.reload(animated: false)
+            let cli = service.cli
+            let list = ControlRequest(command: .list(runningOnly: false))
+            func summary() async throws -> ControlMachine {
+                guard case .machines(let machines) = try await cli.handle(list, report: { _ in }) else {
+                    throw Failure("Expected a list of machines")
+                }
+                return try #require(machines.first { $0.uuid == vm.uuid })
+            }
+            #expect(try await summary().osVersion == "27.3")
+            let store = VMReservationStore(libraryURL: service.automation.library.libraryURL, root: root)
+            try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+            let file = store.directory.appendingPathComponent("Claims.plist")
+            try Data("damaged".utf8).write(to: file, options: .atomic)
+
+            let hidden = try await summary()
+            #expect(hidden.reserved && hidden.reservationExpiresAt == nil && hidden.osVersion == nil)
+            #expect(try await self.denied(server, .init(vm: vm.uuid, action: .status)))
+            await #expect {
+                try await cli.handle(.init(command: .guestInfo(vm: vm.name)), report: { _ in })
+            } throws: { ($0 as? ControlError)?.code == .invalidState }
+
+            try PropertyListEncoder().encode(VMReservationStore.Journal()).write(to: file, options: .atomic)
+            #expect(try await summary().osVersion == "27.3")
+            #expect(try await !self.denied(server, .init(vm: vm.uuid, action: .status)))
+        }
     }
 
     @Test func bootedRequiresExactlyOneRegisteredVMAndReservesTheName() async throws {
@@ -178,6 +277,125 @@ struct MCPAutomationTests {
         }
     }
 
+    @Test func displayReadsMatchCLIAndUpdatesRequireControlAndALiveVM() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let read = AutomationRequest(vm: vm.uuid, action: .getDisplay)
+            let write = AutomationRequest(vm: vm.uuid, action: .setDisplay(.init(automaticallyResizes: false)))
+            #expect(read.action.permission == .view)
+            #expect(write.action.permission == .control)
+            let (reply, _) = try await server.handle(read)
+            let cli = try await service.cli.handle(.init(command: .display(vm: vm.name, change: .init()))) { _ in }
+            guard case .display(let settings) = reply, case .display(let expected) = cli else {
+                Issue.record("Expected display settings" as Comment)
+                return
+            }
+            #expect(settings == expected)
+            #expect(try await self.denied(server, write))
+            #expect(service.security.recentAutomationRequests(for: identity).map(\.operation) == [.getDisplay])
+
+            try service.security.setAccess(.control, for: identity)
+            for invalid in [ControlDisplayChange(), .init(width: 1920), .init(pixelsPerInch: 0), .init(width: 800, height: .max)] {
+                await #expect {
+                    try await server.handle(.init(vm: vm.uuid, action: .setDisplay(invalid)))
+                } throws: { ($0 as? AutomationFailure)?.message == "Invalid display settings." }
+            }
+            await #expect {
+                try await server.handle(write)
+            } throws: { ($0 as? AutomationFailure)?.message == "The virtual machine isn’t running." }
+            #expect(service.automation.sessionManager.session(for: vm) == nil)
+            let history = service.security.recentAutomationRequests(for: identity)
+            #expect(history.map(\.operation) == [.setDisplay, .getDisplay])
+            #expect(history.map(\.operation.changesMachine) == [true, false])
+            service.security.pauseAutomation(for: identity)
+            #expect(try await self.denied(server, read))
+            #expect(try await self.denied(server, write))
+        }
+    }
+
+    @Test func windowCommandsShareTheOpenSessionAndPreserveDisplaySettings() async throws {
+        try await withLibrary { server, service, first, _ in
+            var vm = first
+            vm.configuration.systemType = .linux
+            let display = VBDisplayDevice(width: 1280, height: 960, automaticallyReconfiguresDisplay: true)
+            vm.configuration.hardware.displayDevices = [display]
+            try vm.saveConfiguration()
+            service.automation.library.reload(animated: false)
+            try service.security.setAccess(.control, for: AutomationIdentity(vm))
+            let listed = try #require(service.automation.library.virtualMachines.first { $0.uuid == vm.uuid })
+            let session = try service.automation.session(for: listed)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while session.hostWindow?.styleMask.contains(.fullSizeContentView) != false && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let window = try #require(session.hostWindow)
+            window.identifier = nil // Don't save a frame for the temporary VM.
+            defer { if window.isVisible { window.close() } }
+
+            let request = ControlRequest(command: .window(vm: vm.name, resize: .size(width: 800, height: 500)))
+            guard case .window(let custom) = try await service.cli.handle(request, report: { _ in }) else {
+                Issue.record("Expected window dimensions" as Comment)
+                return
+            }
+            #expect(custom.width == 800 && custom.height == 500)
+            let (reply, _) = try await server.handle(.init(vm: vm.uuid, action: .resizeWindow(.preset(.matchDisplay))))
+            guard case .window(let matched) = reply,
+                  case .window(let current) = try await service.cli.handle(.init(command: .window(vm: vm.name, resize: nil)), report: { _ in }) else {
+                Issue.record("Expected window dimensions" as Comment)
+                return
+            }
+            #expect(current == matched)
+            let available = window.contentRect(forFrameRect: try #require(window.screen).visibleFrame)
+            let scale = window.backingScaleFactor
+            #expect(matched == WindowDimensions(width: min(1280 / scale, available.width),
+                                                 height: min(960 / scale, available.height), backingScaleFactor: scale))
+            for minimized in [true, true, false] {
+                let change = ControlRequest(command: .setWindowMinimized(vm: vm.name, minimized: minimized))
+                guard case .window(let result) = try await service.cli.handle(change, report: { _ in }) else {
+                    Issue.record("Expected the resulting window state" as Comment)
+                    return
+                }
+                #expect(result.minimized == minimized)
+                #expect(window.isMiniaturized == minimized)
+                if minimized {
+                    await #expect {
+                        try await service.cli.handle(request, report: { _ in })
+                    } throws: { ($0 as? ControlError)?.code == .invalidState }
+                }
+            }
+            #expect(session.controller.liveConfiguration.hardware.displayDevices == [display])
+            try await service.automation.sessionManager.closeStoppedSession(for: listed)
+        }
+    }
+
+    @Test func windowResizingRequiresMCPControlAndNeverOpensAWindow() async throws {
+        try await withLibrary { server, service, vm, _ in
+            let identity = try AutomationIdentity(vm)
+            let resize = WindowResize.preset(.matchDisplay)
+            let request = AutomationRequest(vm: vm.uuid, action: .resizeWindow(resize))
+            #expect(request.action.permission == .control)
+            #expect(try await self.denied(server, request))
+            #expect(service.security.recentAutomationRequests(for: identity).isEmpty)
+
+            let cli = ControlRequest(command: .window(vm: vm.name, resize: resize))
+            #expect(service.permits(cli))
+            await #expect {
+                try await service.cli.handle(cli) { _ in }
+            } throws: { ($0 as? ControlError)?.code == .invalidState }
+            try service.security.setAccess(.control, for: identity)
+            await #expect {
+                try await server.handle(request)
+            } throws: { ($0 as? AutomationFailure)?.message.contains("Open the virtual machine window") == true }
+            #expect(service.automation.sessionManager.session(for: vm) == nil)
+            let history = service.security.recentAutomationRequests(for: identity)
+            #expect(history.map(\.operation) == [.resizeWindow])
+            #expect(history.first?.operation.changesMachine == true)
+            await #expect {
+                try await server.handle(.init(vm: vm.uuid, action: .resizeWindow(.size(width: -1, height: 720))))
+            } throws: { ($0 as? AutomationFailure)?.message.contains("positive") == true }
+        }
+    }
+
     @Test func lifecycleFailuresKeepCLIDetailsPrivateAndAuditOnlyMCP() async throws {
         try await withLibrary { server, service, vm, _ in
             let identity = try AutomationIdentity(vm)
@@ -288,6 +506,10 @@ struct MCPAutomationTests {
             let screenshot = ControlRequest(command: .screenshot(vm: vm.name))
             let input = ControlRequest(command: .input(vm: vm.name, action: key))
             let wait = ControlRequest(command: .waitForScreen(vm: vm.name, condition: .stable, screenshot: false))
+            let file = ControlRequest(command: .recordToFile(vm: vm.name, duration: 60, fps: 5))
+            let finish = ControlRequest(command: .finishRecording(vm: vm.name))
+            #expect(service.permits(file))
+            #expect(service.permits(finish))
             let start = ControlRequest(command: .start(vm: vm.name, options: .init(waitFor: .interactive)))
             #expect(service.permits(wait))
             #expect(service.permits(start))
@@ -305,6 +527,8 @@ struct MCPAutomationTests {
             #expect(!service.permits(screenshot))
             #expect(!service.permits(input))
             #expect(!service.permits(wait))
+            #expect(!service.permits(file))
+            #expect(!service.permits(finish))
             #expect(!service.permits(start))
             #expect(service.permits(.init(command: .start(vm: vm.name, options: .init()))))
             #expect(service.permits(.init(command: .start(vm: vm.name, options: .init(waitForGuest: true)))))

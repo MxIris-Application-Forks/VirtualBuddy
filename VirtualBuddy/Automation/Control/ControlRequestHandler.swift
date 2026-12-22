@@ -30,12 +30,13 @@ final class ControlRequestHandler {
         case .start(let vm, let options) where options.waitsForScreen:
             target = vm
             required = .view
-        case .screenshot(let vm, _), .waitForScreen(let vm, _, _), .capture(let vm, _):
+        case .screenshot(let vm, _), .waitForScreen(let vm, _, _), .capture(let vm, _, _),
+             .recordToFile(let vm, _, _, _), .finishRecording(let vm):
             target = vm
             required = .view
         default: return { true }
         }
-        guard let vm = try? automation.virtualMachine(matching: target) else { return { false } }
+        guard let vm = try? interaction.target(target, reservation: request.reservationID) else { return { false } }
         return { [self] in
             guard let current = currentMachine(matching: vm) else { return false }
             return interaction.access(current).allows(required)
@@ -49,7 +50,9 @@ final class ControlRequestHandler {
     private func context(for vm: VBVirtualMachine) -> VMOperationContext {
         // ControlServer enforces the global switch and monitors any required VM grant.
         // A wait must stay bound to its original target even if "booted" changes.
-        VMOperationContext(vm: vm, source: .commandLine) { self.currentMachine(matching: vm) != nil }
+        VMOperationContext(vm: vm, source: .commandLine) {
+            self.currentMachine(matching: vm) != nil && (try? self.library.reservations.requireAccess(to: vm)) != nil
+        }
     }
 
     private func screenPayload(_ result: VMInteractionService.ScreenResult, for vm: VBVirtualMachine) throws -> ControlPayload {
@@ -62,17 +65,57 @@ final class ControlRequestHandler {
                                      readiness: display.readiness, readinessSource: display.source, png: result.data, media: result.media))
     }
 
-    func handle(_ request: ControlRequest, report: @escaping Report) async throws -> ControlPayload {
+    @discardableResult
+    func handle(_ request: ControlRequest, recording: VMInteractionService.FileRecording? = nil,
+                reply: @escaping ControlServer.SendReply = { _ in },
+                report: @escaping Report) async throws -> ControlPayload {
+        // Keep ownership through the last byte of a media reply.
+        @MainActor func deliver(_ payload: ControlPayload) async throws -> ControlPayload {
+            try Task.checkCancellation()
+            try await reply(payload)
+            return payload
+        }
+
         do {
-            return try await perform(request, report: report)
+            let reservations = interaction.reservations
+            if let reference = request.command.target {
+                let vm = try interaction.target(reference, reservation: request.reservationID)
+                if case .status = request.command, request.reservationID == nil, reservations.isReserved(vm) {
+                    return try await deliver(.machine(ControlMachineDetail(machine: summary(for: vm), tunnelCount: 0, pendingTunnelCount: 0)))
+                }
+                let reset = if case .reset = request.command { true } else { false }
+                return try await reservations.withOperation(on: vm, reservation: request.reservationID, reset: reset) { [self] in
+                    try await deliver(perform(request, target: vm, recording: recording, report: report))
+                }
+            }
+            return try await deliver(perform(request, target: nil, recording: nil, report: report))
         } catch let failure as VMLifecycleFailure {
+            if let error = failure.underlying as? VMReservationError { throw ControlError(error) }
             throw failure.underlying
+        } catch let error as VMReservationError {
+            throw ControlError(error)
+        } catch let error as BaseImageError {
+            throw ControlError(error)
         }
     }
 
-    private func perform(_ request: ControlRequest, report: @escaping Report) async throws -> ControlPayload {
+    private func perform(_ request: ControlRequest, target: VBVirtualMachine?, recording: VMInteractionService.FileRecording?,
+                         report: @escaping Report) async throws -> ControlPayload {
+        func machine(_ reference: String) throws -> VBVirtualMachine {
+            guard let target, reference == request.command.target else { throw VMReservationError.lost }
+            return target
+        }
         let timeout = request.timeout
         switch request.command {
+        case .reserve(let references, let base, let create, let ttl, let requestID):
+            return .reservation(try await interaction.reserve(references, base: base, create: create, ttl: ttl, requestID: requestID))
+        case .renew:
+            guard let id = request.reservationID else { throw VMReservationError.lost }
+            return .reservation(try interaction.reservations.renew(id))
+        case .release(let keep, let trash):
+            guard let id = request.reservationID else { throw VMReservationError.lost }
+            try await interaction.reservations.release(id, keep: keep, trash: trash)
+            return .message("Released the reservation.")
         case .list(let runningOnly):
             let machines = library.virtualMachines
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -137,10 +180,23 @@ final class ControlRequestHandler {
             return .tunnelChange(try declineTunnel(request, in: try machine(vm)))
 
         case .display(let vm, let change):
-            return .display(try display(of: try machine(vm), change: change))
-        case .capture(let reference, let request):
+            return .display(try interaction.display(change, in: context(for: machine(vm))))
+        case .window(let vm, let resize):
+            return .window(try interaction.window(resizingTo: resize, in: context(for: machine(vm))))
+        case .setWindowMinimized(let vm, let minimized):
+            return .window(try await interaction.setWindowMinimized(minimized, in: context(for: machine(vm))))
+        case .recordToFile(let reference, let duration, let fps, let showCursor):
             let target = try machine(reference)
-            let result = try await interaction.capture(request, in: context(for: target))
+            return .recording(try await interaction.recordToFile(recording ?? .init(), duration: duration, fps: fps,
+                                                                showCursor: showCursor, in: context(for: target)) {
+                await report("Recording \(target.name.wrappedInSmartQuotes)…")
+            })
+        case .finishRecording(let reference):
+            try interaction.finishRecording(in: context(for: machine(reference)))
+            return .message("Requested the end of the recording. Wait for the recording command to finish writing the file.")
+        case .capture(let reference, let request, let showCursor):
+            let target = try machine(reference)
+            let result = try await interaction.capture(request, showCursor: showCursor, in: context(for: target))
             return try screenPayload(result, for: target)
         case .input(let reference, let action, let observe, let screenshot):
             let target = try machine(reference)
@@ -187,6 +243,7 @@ final class ControlRequestHandler {
         case .baseCreate(let vm, let name):
             return .baseImage(try await createBaseImage(from: try machine(vm), named: name, report: report))
         case .create(let name, let base, let start):
+            guard request.reservationID == nil else { throw VMReservationError.lost }
             return try await createMachine(named: name, from: base, start: start, timeout: timeout, report: report)
         case .reset(let vm):
             return try await reset(try machine(vm))
@@ -194,10 +251,6 @@ final class ControlRequestHandler {
     }
 
     // MARK: - Lookup
-
-    private func machine(_ reference: String) throws -> VBVirtualMachine {
-        try automation.virtualMachine(matching: reference)
-    }
 
     /// The controller of a virtual machine that's running or paused, which is when its live settings can be changed.
     private func liveController(for vm: VBVirtualMachine) throws -> VMController {
@@ -232,16 +285,21 @@ final class ControlRequestHandler {
     }
 
     private func summary(for vm: VBVirtualMachine, status: VMAutomationService.Status) -> ControlMachine {
-        ControlMachine(
+        // A missing expiry can also mean the journal is unreadable or the VM is changing hands.
+        let visible = (try? library.reservations.requireAccess(to: vm)) != nil
+        return ControlMachine(
             name: vm.name,
             uuid: vm.uuid,
             path: vm.bundleURL.path,
             system: vm.configuration.systemType.rawValue,
             state: status.state,
-            detail: status.detail,
-            guest: status.guest?.controlName,
-            osVersion: status.cachedSystem?.osVersion,
+            detail: visible ? status.detail : nil,
+            guest: visible ? status.guest?.controlName : nil,
+            osVersion: visible ? status.cachedSystem?.osVersion : nil,
             baseImage: baseImageName(of: vm),
+            baseUUID: status.baseUUID,
+            reserved: !visible || status.reservationExpiry != nil,
+            reservationExpiresAt: status.reservationExpiry,
             clipboardSharingEnabled: status.clipboardSharingEnabled
         )
     }
@@ -252,9 +310,10 @@ final class ControlRequestHandler {
         let tunnels = tunnels(of: vm)
         return ControlMachineDetail(
             machine: summary(for: vm, status: status),
+            recordingToFile: interaction.isRecordingToFile(vm),
             guestInfo: guestInfo(from: status),
             appearance: controller.flatMap { $0.guestAppearance == nil ? nil : appearance(of: $0) },
-            display: currentDisplay(of: vm),
+            display: interaction.currentDisplay(of: vm),
             tunnelCount: tunnels.tunnels.count,
             pendingTunnelCount: tunnels.pending.count
         )
@@ -281,7 +340,7 @@ final class ControlRequestHandler {
         let boot = VMSessionOptions(bootInRecoveryMode: options.recovery, bootInDFUMode: options.dfu,
                                     bootOnInstallDevice: options.installDevice)
         let result = try await interaction.start(context(for: vm), options: boot, discardSavedState: options.discardSavedState,
-                                                 isolateClipboard: options.noClipboard,
+                                                 isolateClipboard: options.noClipboard, minimized: options.minimized,
                                                  waitFor: options.waitFor, timeout: timeout, includePNG: options.screenshot)
         switch result {
         case .screen(let screen):
@@ -581,36 +640,6 @@ final class ControlRequestHandler {
         return ControlTunnelChange(outcome: "declined", tunnel: ControlTunnel(request, status: nil))
     }
 
-    // MARK: - Display
-
-    private func currentDisplay(of vm: VBVirtualMachine) -> ControlDisplay? {
-        let configuration = automation.controller(for: vm)?.liveConfiguration ?? vm.configuration
-        return configuration.hardware.displayDevices.first.map(ControlDisplay.init)
-    }
-
-    private func display(of vm: VBVirtualMachine, change: ControlDisplayChange) throws -> ControlDisplay {
-        let name = vm.name.wrappedInSmartQuotes
-
-        guard !change.isEmpty else {
-            guard let display = currentDisplay(of: vm) else { throw ControlError(.unsupported, "\(name) doesn't have a display.") }
-            return display
-        }
-
-        let controller = try liveController(for: vm)
-        guard controller.canEditLiveDisplay, var device = controller.liveConfiguration.hardware.displayDevices.first else {
-            throw ControlError(.unsupported, "The display of \(name) can't be changed while it's running. That takes macOS 14 or later on this Mac, and the virtual machine not being in the middle of something else.")
-        }
-
-        if let width = change.width { device.width = width }
-        if let height = change.height { device.height = height }
-        if let pixelsPerInch = change.pixelsPerInch { device.pixelsPerInch = pixelsPerInch }
-        if let automaticallyResizes = change.automaticallyResizes { device.automaticallyReconfiguresDisplay = automaticallyResizes }
-
-        try controller.updateLiveDisplay(device)
-
-        return controller.liveConfiguration.hardware.displayDevices.first.map(ControlDisplay.init) ?? ControlDisplay(device)
-    }
-
     // MARK: - Shared Folders
 
     private func shares(of vm: VBVirtualMachine) -> [ControlShare] {
@@ -896,17 +925,6 @@ private extension ControlTunnel {
             destination: tunnel.destinationSide.description,
             enabled: tunnel.isEnabled,
             status: status
-        )
-    }
-}
-
-private extension ControlDisplay {
-    init(_ device: VBDisplayDevice) {
-        self.init(
-            width: device.width,
-            height: device.height,
-            pixelsPerInch: device.pixelsPerInch,
-            automaticallyResizes: device.automaticallyReconfiguresDisplay
         )
     }
 }

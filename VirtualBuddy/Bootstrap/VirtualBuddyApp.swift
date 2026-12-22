@@ -47,6 +47,12 @@ struct VirtualBuddyApp: App {
         }
         .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About VirtualBuddy") {
+                    AboutWindowController.show()
+                }
+            }
+
             #if ENABLE_SPARKLE
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
@@ -77,6 +83,15 @@ struct VirtualBuddyApp: App {
                         BaseImagePrompts.openBaseImagesWindow(library: library)
                     }
                 }
+            }
+
+            CommandGroup(replacing: .help) {
+                Button {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/insidegui/VirtualBuddy/blob/main/README.md")!)
+                } label: {
+                    Label("VirtualBuddy Help", systemImage: "lightbulb")
+                }
+                .keyboardShortcut("?", modifiers: .command)
             }
         }
         .handlesExternalEvents(matching: ["*"])

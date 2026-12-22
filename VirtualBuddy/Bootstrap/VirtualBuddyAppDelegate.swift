@@ -46,8 +46,8 @@ import Combine
         let handler = commandHandler
         return ControlServer(permissionCheck: handler.permissionCheck) {
             try CommandLineAccess.requireEnabled()
-        } handler: { request, report in
-            try await handler.handle(request, report: report)
+        } handler: { request, recording, report, reply in
+            try await handler.handle(request, recording: recording, reply: reply, report: report)
         }
     }()
 
@@ -129,6 +129,7 @@ import Combine
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        GuestAppArchive.removeCachedArchive()
         mcpServer.stop()
         debugBroker.stop()
         controlServer.stop()

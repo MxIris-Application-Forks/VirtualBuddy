@@ -89,7 +89,7 @@ struct HostConnection: Sendable {
             // Startup can itself take time (for example, when restoring a saved session).
             let extra: Int
             switch request.action {
-            case .start(_, let timeout), .waitForScreen(_, let timeout): extra = timeout
+            case .start(_, let timeout, _), .waitForScreen(_, let timeout): extra = timeout
             case .input(_, _, let observation?): extra = Int(observation.timeout)
             default: extra = 0
             }
@@ -103,6 +103,8 @@ struct HostConnection: Sendable {
             case .failure(let message): throw AutomationFailure(message)
             case .machines(let machines): output = ["machines": try Value(encoding: machines)]
             case .status(let machine): output = try Value(encoding: machine)
+            case .display(let display): output = try Value(encoding: display)
+            case .window(let dimensions): output = try Value(encoding: dimensions)
             case .screen(let machine, let metadata, let timedOut, let descriptor):
                 guard case .object(var fields) = try Value(encoding: machine) else {
                     throw AutomationFailure("Invalid virtual machine status.")
@@ -133,7 +135,7 @@ struct HostConnection: Sendable {
                 if case .input = request.action {
                     content.append(.text("Input was sent, but the screen wait timed out. Inspect the result before repeating the action."))
                 } else {
-                    content.append(.text("The wait timed out. Inspect the screen for prompts or call wait_for_screen again. If there’s no image, check that the window is open and isn’t minimized."))
+                    content.append(.text("The wait timed out. Inspect the screen for prompts or call wait_for_screen again. Keep the VM window open. Minimized capture requires macOS 27 or later."))
                 }
             }
             if let media {
